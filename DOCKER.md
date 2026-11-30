@@ -16,12 +16,17 @@ git clone https://github.com/marshalmiller/acessiblity-auditor.git
 cd acessiblity-auditor
 ```
 
-### 2. Set up environment variables (optional)
+### 2. Set up environment variables
 
 ```bash
 cp .env.example .env
-# Edit .env and set a secure SECRET_KEY
+# Generate a key, then edit .env and set SECRET_KEY to that value
+python -c "import secrets; print(secrets.token_hex(32))"
 ```
+
+The application requires a non-empty, unique `SECRET_KEY`. If upgrading, replace
+any old example key in `.env`; the previously published defaults are rejected.
+Keep the same key across workers and restarts, and keep it private.
 
 ### 3. Build and run with Docker Compose
 
@@ -58,9 +63,12 @@ docker run -d \
   --name accessibility-auditor \
   -p 5000:5000 \
   -v $(pwd)/instance:/app/instance \
-  -e SECRET_KEY="your-secret-key-here" \
+  -e SECRET_KEY="$SECRET_KEY" \
   ghcr.io/marshalmiller/acessiblity-auditor:latest
 ```
+
+Set `SECRET_KEY` in your shell to a securely generated value before running this
+command. Docker Compose reads it from your shell or `.env`.
 
 ### 3. Or use with Docker Compose
 

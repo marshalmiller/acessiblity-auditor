@@ -28,7 +28,7 @@ fi
 
 # Start the application
 echo "🏗️  Building and starting containers..."
-docker-compose up -d --build
+docker-compose up -d --build || exit 1
 
 # Wait for the application to be ready
 echo ""

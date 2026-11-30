@@ -33,6 +33,7 @@ if not exist .env (
 REM Start the application
 echo Building and starting containers...
 docker-compose up -d --build
+if errorlevel 1 exit /b 1
 
 REM Wait for the application to be ready
 echo.

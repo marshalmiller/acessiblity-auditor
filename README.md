@@ -40,6 +40,11 @@ This auditor uses:
 
 ## Deployment
 
+Set `SECRET_KEY` to a private, securely generated value before starting the
+application. For example, generate one with
+`python -c "import secrets; print(secrets.token_hex(32))"`. Use the same key
+across workers and restarts; replace any old example key when upgrading.
+
 ### Docker (Recommended)
 
 Pre-built images are automatically published to GitHub Container Registry on every commit.
@@ -47,7 +52,7 @@ Pre-built images are automatically published to GitHub Container Registry on eve
 **Quick Start with Pre-built Image:**
 ```bash
 docker pull ghcr.io/marshalmiller/acessiblity-auditor:latest
-docker-compose up -d
+docker-compose -f docker-compose.ghcr.yml up -d
 ```
 
 **Or build locally:**
@@ -71,6 +76,7 @@ See [DOCKER.md](DOCKER.md) for complete deployment instructions, including:
    ```
 3. Run the application:
    ```bash
+   export SECRET_KEY="<generated-key>"
    python app.py
    ```
 
