@@ -38,14 +38,18 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt gunicorn
 
 # Install Playwright browsers
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN playwright install chromium
 RUN playwright install-deps chromium
 
 # Copy application files
 COPY . .
 
-# Create instance directory for database
-RUN mkdir -p instance
+# Create writable application directories and a non-root runtime user
+RUN groupadd --system --gid 10001 app \
+    && useradd --system --uid 10001 --gid app --create-home app \
+    && mkdir -p instance /tmp/accessibility_uploads \
+    && chown -R app:app /app /tmp/accessibility_uploads /ms-playwright
 
 # Set environment variables
 ENV FLASK_APP=app.py
@@ -53,6 +57,9 @@ ENV PYTHONUNBUFFERED=1
 
 # Expose port
 EXPOSE 5000
+
+# Run the application without root privileges
+USER app
 
 # Run with gunicorn for production
 CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "2", "--timeout", "120", "app:app"]

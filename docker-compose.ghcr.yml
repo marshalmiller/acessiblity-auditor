@@ -8,6 +8,10 @@ services:
   web:
     image: ghcr.io/marshalmiller/acessiblity-auditor:latest
     container_name: accessibility-auditor
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "5000:5000"
     volumes:
