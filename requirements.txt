@@ -7,6 +7,6 @@ pdfminer.six>=20260107
 requests>=2.31.0
 Werkzeug>=3.1.9
 python-docx>=1.2.0
-gunicorn>=21.2.0
+gunicorn>=27.0.1
 certifi>=2026.11.20
 idna>=3.15
