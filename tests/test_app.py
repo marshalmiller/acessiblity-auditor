@@ -270,6 +270,30 @@ class TestAuditFileRoute:
             assert audit is not None
             assert audit.audit_type == "pdf"
 
+    @patch("app.check_pdf_accessibility")
+    def test_same_filename_uploads_use_distinct_temporary_files(self, mock_check, client):
+        uploaded_files = []
+
+        def capture_upload(path):
+            with open(path, "rb") as uploaded_file:
+                uploaded_files.append((path, uploaded_file.read()))
+            return {"violations": [], "passes": [], "incomplete": [], "inapplicable": []}
+
+        mock_check.side_effect = capture_upload
+        for content in (b"first upload", b"second upload"):
+            data = {"file": (BytesIO(content), "report.pdf")}
+            response = client.post(
+                "/audit/file",
+                data=data,
+                content_type="multipart/form-data",
+            )
+            assert response.status_code == 302
+
+        assert [content for _, content in uploaded_files] == [b"first upload", b"second upload"]
+        paths = [path for path, _ in uploaded_files]
+        assert paths[0] != paths[1]
+        assert all(not os.path.exists(path) for path in paths)
+
 
 class TestAuditDetailRoute:
     def test_detail_returns_200(self, client, sample_audit):

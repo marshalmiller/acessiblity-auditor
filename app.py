@@ -827,10 +827,11 @@ def audit_file():
         audit_type = "docx"
     else:  # html / htm
         audit_type = "html"
-    tmp_path = os.path.join(app.config["UPLOAD_FOLDER"], filename)
-    uploaded_file.save(tmp_path)
+    fd, tmp_path = tempfile.mkstemp(dir=app.config["UPLOAD_FOLDER"], suffix=f".{ext}")
+    os.close(fd)
 
     try:
+        uploaded_file.save(tmp_path)
         if ext == "pdf":
             results = check_pdf_accessibility(tmp_path)
         elif ext == "docx":
