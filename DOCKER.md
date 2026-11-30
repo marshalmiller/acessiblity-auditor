@@ -143,12 +143,26 @@ For production:
 
 1. **Always set a secure SECRET_KEY** in your `.env` file
 2. **Use a reverse proxy** (nginx, Caddy, Traefik) for HTTPS
-3. **Increase workers** in Dockerfile if needed:
+3. **Increase workers** in Dockerfile if needed, retaining multiple threads per worker:
    ```dockerfile
-   CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "4", "--timeout", "120", "app:app"]
+   CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "4", "--threads", "4", "--timeout", "120", "app:app"]
    ```
 4. **Set up monitoring** and logging
 5. **Regular backups** of the `instance/` folder
+
+Audit and Markdown conversion submissions share a limit of 10 requests per client IP
+per 60 seconds and one active expensive request per instance. Excess requests return
+HTTP 429 or 503, respectively, with a `Retry-After` header. Jina conversions have a
+15-second total timeout and a 4 MiB response limit. Other requests, including health
+checks, remain available while an audit runs.
+
+The limits use local SQLite files in `LIMIT_DIRECTORY` (default
+`/tmp/accessibility_limits`); all Gunicorn workers in an instance must use the same
+writable directory on a filesystem with SQLite locking. Independent containers have
+independent limits: enforce deployment-wide limits at a shared gateway. Client IPs
+come from the direct connection, not `X-Forwarded-For`. Behind a reverse proxy, all
+clients may therefore share one limit; configure trusted proxy handling separately
+and never trust forwarding headers from arbitrary clients.
 
 ## Troubleshooting
 
@@ -181,7 +195,7 @@ docker-compose exec web python migrate_db.py
 ## Architecture
 
 - **Base Image**: Python 3.13-slim
-- **Web Server**: Gunicorn with 2 workers (configurable)
+- **Web Server**: Gunicorn with 2 workers and 4 threads per worker (configurable)
 - **Browser**: Chromium via Playwright
 - **Database**: SQLite (upgradeable to PostgreSQL)
 - **Port**: 5000 (internal), mapped to host

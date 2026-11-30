@@ -6,9 +6,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
+import aiohttp
 import pytest
 from bs4 import BeautifulSoup
 
@@ -189,7 +193,7 @@ class TestRequestLimits:
         assert int(response.headers["Retry-After"]) > 0
         assert client.post("/audit/url", environ_base={"REMOTE_ADDR": "192.0.2.2"}).status_code == 302
         assert client.get("/health", environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code == 200
-        with patch("app.time.time", return_value=__import__("time").time() + 61):
+        with patch("app.time.time", return_value=time.time() + 61):
             assert client.post("/audit/url", environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code == 302
 
     @patch("app.check_url_accessibility", side_effect=RuntimeError("failed"))
@@ -203,6 +207,61 @@ class TestRequestLimits:
         app.config["RATE_LIMIT"] = 1
         assert client.post("/audit/url", headers={"X-Forwarded-For": "192.0.2.1"}).status_code == 302
         assert client.post("/audit/url", headers={"X-Forwarded-For": "192.0.2.2"}).status_code == 429
+
+
+class TestMarkdownFetch:
+    @pytest.fixture
+    def reader_server(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/error":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    if self.path == "/slow":
+                        for _ in range(20):
+                            self.wfile.write(b"x")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    elif self.path == "/large":
+                        self.wfile.write(b"x" * (4 * 1024 * 1024 + 1))
+                    else:
+                        self.wfile.write(b"# Example")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    @pytest.mark.parametrize("path, expected", [
+        ("/ok", "# Example"),
+        ("/error", "HTTP error 404"),
+        ("/large", "response is too large"),
+        ("/slow", "Request timed out"),
+    ])
+    def test_fetch_responses_and_total_timeout(self, reader_server, path, expected):
+        from app import convert_to_markdown
+
+        original_get = aiohttp.ClientSession.get
+        original_timeout = aiohttp.ClientTimeout
+
+        def local_get(session, url, **kwargs):
+            return original_get(session, reader_server + path, **kwargs)
+
+        with patch("aiohttp.ClientSession.get", local_get), \
+             patch("aiohttp.ClientTimeout", side_effect=lambda **kwargs: original_timeout(total=0.2)):
+            result = convert_to_markdown("https://example.com")
+        assert expected in (result["markdown"] or result["error"])
 
 
 class TestMarkdownViewer:
