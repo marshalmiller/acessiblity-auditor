@@ -2,6 +2,8 @@
 
 import json
 import os
+import sqlite3
+import subprocess
 import sys
 import tempfile
 from io import BytesIO
@@ -29,11 +31,14 @@ from app import (
 
 
 @pytest.fixture
-def client():
+def client(tmp_path):
     """Create a test client with an in-memory database."""
     app.config["TESTING"] = True
     app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///:memory:"
     app.config["WTF_CSRF_ENABLED"] = False
+    app.config["LIMIT_DIRECTORY"] = str(tmp_path)
+    app.config["RATE_LIMIT"] = 10
+    app.config["RATE_WINDOW"] = 60
 
     with app.app_context():
         db.create_all()
@@ -145,6 +150,59 @@ class TestHelpers:
 # ---------------------------------------------------------------------------
 # Route Tests
 # ---------------------------------------------------------------------------
+
+
+class TestRequestLimits:
+    @pytest.mark.parametrize("route", [
+        "/audit/url",
+        "/audit/file",
+        "/audit/1/rerun",
+        "/convert/url",
+        "/audit/1/convert-markdown",
+    ])
+    def test_expensive_routes_reject_when_another_process_is_busy(self, client, route):
+        path = os.path.join(app.config["LIMIT_DIRECTORY"], "work.sqlite3")
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c",
+             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+             "c.execute('BEGIN EXCLUSIVE'); print('ready'); sys.stdin.read()",
+             path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        try:
+            assert process.stdout.readline() == b"ready\n"
+            response = client.post(route)
+            assert response.status_code == 503
+            assert response.headers["Retry-After"] == "5"
+            assert client.get("/health").status_code == 200
+        finally:
+            process.stdin.close()
+            process.wait(timeout=5)
+            process.stdout.close()
+
+    def test_rate_limit_shared_across_routes_and_ips(self, client):
+        app.config["RATE_LIMIT"] = 2
+        for route in ("/audit/url", "/convert/url"):
+            assert client.post(route, environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code == 302
+        response = client.post("/audit/file", environ_base={"REMOTE_ADDR": "192.0.2.1"})
+        assert response.status_code == 429
+        assert int(response.headers["Retry-After"]) > 0
+        assert client.post("/audit/url", environ_base={"REMOTE_ADDR": "192.0.2.2"}).status_code == 302
+        assert client.get("/health", environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code == 200
+        with patch("app.time.time", return_value=__import__("time").time() + 61):
+            assert client.post("/audit/url", environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code == 302
+
+    @patch("app.check_url_accessibility", side_effect=RuntimeError("failed"))
+    def test_work_lock_released_after_failure(self, mock_check, client):
+        assert client.post("/audit/url", data={"url": "example.com"}).status_code == 302
+        with sqlite3.connect(os.path.join(app.config["LIMIT_DIRECTORY"], "work.sqlite3"), timeout=0) as conn:
+            conn.execute("BEGIN EXCLUSIVE")
+
+    @patch("app.check_url_accessibility", side_effect=ValueError("test"))
+    def test_forwarded_header_does_not_bypass_limit(self, mock_check, client):
+        app.config["RATE_LIMIT"] = 1
+        assert client.post("/audit/url", headers={"X-Forwarded-For": "192.0.2.1"}).status_code == 302
+        assert client.post("/audit/url", headers={"X-Forwarded-For": "192.0.2.2"}).status_code == 429
 
 
 class TestMarkdownViewer:
