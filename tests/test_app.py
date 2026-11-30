@@ -8,6 +8,7 @@ from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import pytest
+from bs4 import BeautifulSoup
 
 # Ensure the project root is on the path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -144,6 +145,28 @@ class TestHelpers:
 # ---------------------------------------------------------------------------
 # Route Tests
 # ---------------------------------------------------------------------------
+
+
+class TestMarkdownViewer:
+    @pytest.mark.parametrize("audit_route", [False, True])
+    @patch("app.convert_to_markdown")
+    def test_viewer_uses_local_marked(self, mock_convert, client, sample_audit, audit_route):
+        mock_convert.return_value = {"markdown": "# Example", "error": None}
+        if audit_route:
+            response = client.post(f"/audit/{sample_audit}/convert-markdown")
+        else:
+            response = client.post("/convert/url", data={"url": "https://example.com"})
+
+        assert response.status_code == 200
+        scripts = BeautifulSoup(response.data, "html.parser").find_all("script", src=True)
+        assert [script["src"] for script in scripts] == [
+            "/static/js/main.js",
+            "/static/js/marked.min.js",
+        ]
+        asset = client.get(scripts[1]["src"])
+        assert asset.status_code == 200
+        assert b"marked v11.1.1" in asset.data
+        assert b"# Example" in response.data
 
 
 class TestIndexRoute:
