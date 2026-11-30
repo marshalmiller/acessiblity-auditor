@@ -246,6 +246,24 @@ class TestMarkdownViewer:
                     assert page.locator("#preview-view").is_visible()
                     page.get_by_role("button", name="Edit", exact=False).click()
                     assert page.locator("#editor-view").is_visible()
+                    page.evaluate("""() => {
+                        navigator.clipboard.writeText = text => {
+                            window.copiedText = text;
+                            return Promise.resolve();
+                        };
+                    }""")
+                    page.get_by_role("button", name="Copy").click()
+                    assert page.evaluate("window.copiedText").startswith("# Edited")
+                    with page.expect_download() as download:
+                        page.get_by_role("button", name="Download").click()
+                    assert download.value.suggested_filename == "example_com.md"
+
+                    page.evaluate("""() => {
+                        marked.parse = () => { throw new Error('<img src=x onerror=alert(1)>'); };
+                    }""")
+                    page.get_by_role("button", name="Preview", exact=False).click()
+                    assert preview.locator("img").count() == 0
+                    assert "<img src=x onerror=alert(1)>" in preview.inner_text()
                 finally:
                     browser.close()
         finally:

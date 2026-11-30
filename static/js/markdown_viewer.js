@@ -17,7 +17,7 @@ function toggleView(view) {
   currentView = view;
   const editorView = document.getElementById('editor-view');
   const previewView = document.getElementById('preview-view');
-  
+
   if (view === 'edit') {
     editorView.style.display = 'block';
     editorView.style.width = '100%';
@@ -39,7 +39,7 @@ function toggleView(view) {
 function updatePreview() {
   const markdown = document.getElementById('markdown-editor').value;
   const preview = document.getElementById('markdown-preview');
-  
+
   try {
     // Configure marked for better accessibility
     marked.setOptions({
@@ -48,7 +48,7 @@ function updatePreview() {
       headerIds: true,
       mangle: false
     });
-    
+
     preview.innerHTML = DOMPurify.sanitize(marked.parse(markdown));
   } catch (e) {
     preview.textContent = 'Error rendering Markdown: ' + e.message;
@@ -65,7 +65,7 @@ document.getElementById('markdown-editor').addEventListener('input', function() 
 function checkAccessibility() {
   const markdown = document.getElementById('markdown-editor').value;
   accessibilityIssues = [];
-  
+
   // Check 1: Images without alt text
   const imagesWithoutAlt = markdown.match(/!\[\s*\]\([^)]+\)/g);
   if (imagesWithoutAlt) {
@@ -77,7 +77,7 @@ function checkAccessibility() {
       matches: imagesWithoutAlt.length
     });
   }
-  
+
   // Check 2: Non-descriptive link text
   const nonDescriptiveLinks = markdown.match(/\[(here|click here|read more|link|this)\]\([^)]+\)/gi);
   if (nonDescriptiveLinks) {
@@ -89,7 +89,7 @@ function checkAccessibility() {
       matches: nonDescriptiveLinks.length
     });
   }
-  
+
   // Check 3: Missing heading hierarchy
   const headings = markdown.match(/^#{1,6}\s+.+$/gm) || [];
   if (headings.length > 0) {
@@ -102,7 +102,7 @@ function checkAccessibility() {
       }
       prevLevel = level;
     });
-    
+
     if (hasSkipped) {
       accessibilityIssues.push({
         severity: 'warning',
@@ -113,7 +113,7 @@ function checkAccessibility() {
       });
     }
   }
-  
+
   // Check 4: Missing document title
   const hasH1 = markdown.match(/^#\s+.+$/m);
   if (!hasH1) {
@@ -125,7 +125,7 @@ function checkAccessibility() {
       matches: 1
     });
   }
-  
+
   // Check 5: Very long alt text
   const longAlt = markdown.match(/!\[(.{150,})\]/g);
   if (longAlt) {
@@ -137,7 +137,7 @@ function checkAccessibility() {
       matches: longAlt.length
     });
   }
-  
+
   // Check 6: Raw URLs instead of linked text
   const rawUrls = markdown.match(/(?<!\[|\()(https?:\/\/[^\s\)]+)(?!\))/g);
   if (rawUrls) {
@@ -155,20 +155,20 @@ function checkAccessibility() {
       });
     }
   }
-  
+
   displayAccessibilityIssues();
 }
 
 function displayAccessibilityIssues() {
   const panel = document.getElementById('accessibility-issues');
   const list = document.getElementById('issues-list');
-  
+
   if (accessibilityIssues.length === 0) {
     list.innerHTML = '<div class="issue-item issue-success"><strong>✓ No accessibility issues found!</strong><p>Your Markdown follows accessibility best practices.</p></div>';
     panel.style.display = 'block';
     return;
   }
-  
+
   let html = '';
   accessibilityIssues.forEach(issue => {
     const severityClass = `issue-${issue.severity}`;
@@ -185,7 +185,7 @@ function displayAccessibilityIssues() {
       </div>
     `;
   });
-  
+
   list.innerHTML = html;
   panel.style.display = 'block';
 }
@@ -208,7 +208,7 @@ function downloadMarkdown() {
   const content = document.getElementById('markdown-editor').value;
   const url = document.getElementById('markdown-source').getAttribute('href');
   const filename = url.replace(/https?:\/\//, '').replace(/[^a-z0-9]/gi, '_') + '.md';
-  
+
   const blob = new Blob([content], { type: 'text/markdown' });
   const link = document.createElement('a');
   link.href = URL.createObjectURL(blob);
