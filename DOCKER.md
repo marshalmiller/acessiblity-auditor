@@ -137,6 +137,24 @@ SECRET_KEY=your-generated-key-here
 
 The SQLite database is stored in the `./instance` folder on your host machine, which is mounted as a volume. This ensures your audit data persists across container restarts.
 
+## Security Event Logging
+
+The application appends JSON lines to `instance/security-events.jsonl` by default,
+independently of the audit database. Set `AUDIT_LOG_PATH` to an absolute writable
+file path to use a different location. Persist that location outside the container
+and forward it to a protected, append-only log service with appropriate retention;
+the local file itself is not tamper-proof and must be monitored and rotated.
+The default Compose instance mount persists the file. Gunicorn's normal logs
+remain available through `docker-compose logs`.
+
+Events record UTC timestamps, request IDs, the direct peer IP, HTTP method, route
+pattern, audit ID (when present), status, and action outcome. Action attempts are
+recorded before deletion, auditing, rerunning, or conversion; HTTP errors are also
+recorded. URLs, query strings, filenames, file contents, and error messages are not
+included. The peer IP is the proxy's address when behind a reverse proxy; forwarded
+headers are not trusted. An unavailable log prevents these actions from starting,
+and subsequent write failures are reported in the application error log.
+
 ## Production Deployment
 
 For production:
