@@ -42,6 +42,12 @@ os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
 db = SQLAlchemy(app)
 
+@app.after_request
+def add_content_security_policy(response):
+    response.headers["Content-Security-Policy"] = "script-src 'self'; object-src 'none'; base-uri 'self'"
+    return response
+
+
 # Path to the bundled axe-core script served locally
 AXE_CORE_PATH = os.path.join(os.path.dirname(__file__), "static", "js", "axe.min.js")
 

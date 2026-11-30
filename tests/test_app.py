@@ -2,13 +2,17 @@
 
 import json
 import os
+import shutil
 import sys
 import tempfile
+import threading
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import pytest
 from bs4 import BeautifulSoup
+from playwright.sync_api import sync_playwright
+from werkzeug.serving import make_server
 
 # Ensure the project root is on the path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -162,11 +166,91 @@ class TestMarkdownViewer:
         assert [script["src"] for script in scripts] == [
             "/static/js/main.js",
             "/static/js/marked.min.js",
+            "/static/js/purify.min.js",
+            "/static/js/markdown_viewer.js",
         ]
         asset = client.get(scripts[1]["src"])
         assert asset.status_code == 200
         assert b"marked v11.1.1" in asset.data
         assert b"# Example" in response.data
+        assert response.headers["Content-Security-Policy"] == (
+            "script-src 'self'; object-src 'none'; base-uri 'self'"
+        )
+
+    @pytest.mark.parametrize("audit_route", [False, True])
+    @patch("app.convert_to_markdown")
+    def test_preview_sanitizes_fetched_and_edited_markdown(
+        self, mock_convert, client, sample_audit, audit_route
+    ):
+        mock_convert.return_value = {
+            "markdown": (
+                '# Safe heading\n\n**bold** and <kbd>Ctrl</kbd>\n\n'
+                '<img src=x onerror="window.xss=1">\n\n'
+                '[bad](javascript:alert(1))\n\n'
+                '<svg onload="window.xss=2"></svg>'
+            ),
+            "error": None,
+        }
+        server = make_server("127.0.0.1", 0, app)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with sync_playwright() as playwright:
+                executable = shutil.which("chromium") or shutil.which("chromium-browser")
+                if not executable and not os.path.exists(playwright.chromium.executable_path):
+                    pytest.skip("Chromium is not installed")
+                browser = playwright.chromium.launch(
+                    headless=True, executable_path=executable
+                )
+                try:
+                    page = browser.new_page()
+                    page.goto(f"http://127.0.0.1:{server.server_port}/")
+                    path = (
+                        f"/audit/{sample_audit}/convert-markdown"
+                        if audit_route else "/convert/url"
+                    )
+                    page.evaluate("""path => {
+                        const form = document.createElement('form');
+                        form.method = 'POST';
+                        form.action = path;
+                        const input = document.createElement('input');
+                        input.name = 'url';
+                        input.value = 'https://example.com';
+                        form.appendChild(input);
+                        document.body.appendChild(form);
+                        form.submit();
+                    }""", path)
+                    page.wait_for_selector("#markdown-preview h1", state="attached")
+                    preview = page.locator("#markdown-preview")
+                    assert preview.locator("h1").inner_text() == "Safe heading"
+                    assert preview.locator("strong").inner_text() == "bold"
+                    assert preview.locator("kbd").inner_text() == "Ctrl"
+                    assert preview.locator("[onerror], [onload], a[href^='javascript:']").count() == 0
+                    assert page.evaluate("window.xss") is None
+
+                    page.get_by_role("button", name="Split View").click()
+                    page.locator("#markdown-editor").fill(
+                        '# Edited\n\n<img src=x onerror="window.xss=3">\n\n'
+                        '[bad](javascript:alert(1))'
+                    )
+                    assert preview.locator("h1").inner_text() == "Edited"
+                    assert preview.locator("[onerror], a[href^='javascript:']").count() == 0
+                    page.evaluate("""() => {
+                        const script = document.createElement('script');
+                        script.textContent = 'window.inlineRan = true';
+                        document.body.appendChild(script);
+                    }""")
+                    assert page.evaluate("window.inlineRan") is None
+                    assert page.evaluate("window.xss") is None
+                    page.get_by_role("button", name="Preview", exact=False).click()
+                    assert page.locator("#preview-view").is_visible()
+                    page.get_by_role("button", name="Edit", exact=False).click()
+                    assert page.locator("#editor-view").is_visible()
+                finally:
+                    browser.close()
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class TestIndexRoute:
