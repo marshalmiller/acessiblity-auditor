@@ -43,7 +43,8 @@ database and security log created by older root-running containers. An existing
 uploads volume may likewise need its ownership updated once before starting:
 
 ```bash
-docker-compose run --rm --no-deps --user 0 --entrypoint chown web \
+docker-compose run --rm --no-deps --user 0 --cap-add CHOWN \
+  --cap-add DAC_OVERRIDE --entrypoint chown web \
   -R 10001:10001 /tmp/accessibility_uploads
 ```
 
