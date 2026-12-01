@@ -33,7 +33,7 @@
 
   {% if audit.status == "error" %}
     <div class="alert alert-danger" role="alert">
-      <strong>Audit failed:</strong> {{ audit.error_message }}
+      <strong>Audit failed:</strong> The audit could not be completed. See server logs for details.
     </div>
   {% else %}
     <div class="score-panel" aria-label="Audit score summary">
@@ -105,7 +105,7 @@
         
         {% if h.status == "error" %}
           <div class="history-error">
-            <strong>Error:</strong> {{ h.error_message | truncate(100) }}
+            <strong>Error:</strong> The audit could not be completed. See server logs for details.
           </div>
         {% else %}
           <div class="history-stats">
