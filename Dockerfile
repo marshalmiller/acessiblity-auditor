@@ -49,7 +49,7 @@ COPY . .
 RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --create-home app \
     && mkdir -p instance /tmp/accessibility_uploads \
-    && chown -R app:app /app /tmp/accessibility_uploads /ms-playwright
+    && chown -R app:app /app/instance /tmp/accessibility_uploads
 
 # Set environment variables
 ENV FLASK_APP=app.py
