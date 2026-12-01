@@ -194,7 +194,7 @@ def check_url_accessibility(url: str) -> dict:
     axe_script = _load_axe_script()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, chromium_sandbox=True)
         try:
             context = browser.new_context(
                 user_agent=(
@@ -228,13 +228,14 @@ def check_url_accessibility(url: str) -> dict:
 
 
 def check_html_accessibility(html_content: str, filename: str) -> dict:
-    """Run axe-core against an uploaded HTML file using Playwright."""
+    """Run axe-core against uploaded HTML without allowing network requests."""
     axe_script = _load_axe_script()
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(headless=True, chromium_sandbox=True)
         try:
             page = browser.new_page()
+            page.route("**/*", lambda route: route.abort())
             page.set_content(html_content, wait_until="domcontentloaded")
             page.evaluate(axe_script)
             results = page.evaluate(

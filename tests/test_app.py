@@ -23,6 +23,8 @@ from app import (
     _normalise_url,
     allowed_file,
     app,
+    check_html_accessibility,
+    check_url_accessibility,
     db,
 )
 
@@ -179,6 +181,51 @@ class TestHelpers:
     def test_compute_score_empty(self):
         score = _compute_score([], [], [])
         assert score == 100.0
+
+
+class TestBrowserSandbox:
+    @pytest.mark.parametrize(
+        ("checker", "args"),
+        [
+            (check_html_accessibility, ("<html></html>", "test.html")),
+            (check_url_accessibility, ("https://example.com",)),
+        ],
+    )
+    @patch("app._load_axe_script", return_value="axe")
+    @patch("app.sync_playwright")
+    def test_chromium_sandbox_enabled(self, mock_playwright, _mock_axe, checker, args):
+        browser = mock_playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_page.return_value
+        context = browser.new_context.return_value
+        context.new_page.return_value = page
+        page.evaluate.side_effect = [
+            None,
+            {"violations": [], "passes": [], "incomplete": [], "inapplicable": []},
+        ]
+
+        checker(*args)
+
+        mock_playwright.return_value.__enter__.return_value.chromium.launch.assert_called_once_with(
+            headless=True, chromium_sandbox=True
+        )
+
+    @patch("app._load_axe_script", return_value="axe")
+    @patch("app.sync_playwright")
+    def test_uploaded_html_cannot_make_network_requests(self, mock_playwright, _mock_axe):
+        browser = mock_playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_page.return_value
+        page.evaluate.side_effect = [
+            None,
+            {"violations": [], "passes": [], "incomplete": [], "inapplicable": []},
+        ]
+
+        check_html_accessibility("<html></html>", "test.html")
+
+        pattern, handler = page.route.call_args.args
+        route = MagicMock()
+        handler(route)
+        assert pattern == "**/*"
+        route.abort.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------

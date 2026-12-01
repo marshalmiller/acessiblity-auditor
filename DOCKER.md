@@ -30,6 +30,16 @@ Keep the same key across workers and restarts, and keep it private.
 
 ### 3. Build and run with Docker Compose
 
+The container runs as UID 10001. Create the bind-mounted database directory
+and make it writable by that user:
+
+```bash
+mkdir -p instance
+sudo chown -R 10001:10001 instance
+```
+
+Then start the application:
+
 ```bash
 docker-compose up -d
 ```
@@ -38,6 +48,9 @@ This will:
 - Build the Docker image
 - Start the application on http://localhost:5000
 - Create a volume for database persistence
+
+Uploaded HTML is audited without external network requests, so externally hosted
+assets are not loaded during those audits.
 
 ### 4. Access the application
 
@@ -58,9 +71,17 @@ docker pull ghcr.io/marshalmiller/acessiblity-auditor:latest
 
 ### 2. Run with Docker
 
+Prepare the database directory for the container's non-root user:
+```bash
+mkdir -p instance
+sudo chown -R 10001:10001 instance
+```
+
 ```bash
 docker run -d \
   --name accessibility-auditor \
+  --cap-drop=ALL \
+  --security-opt no-new-privileges:true \
   -p 5000:5000 \
   -v $(pwd)/instance:/app/instance \
   -e SECRET_KEY="$SECRET_KEY" \
@@ -196,6 +217,11 @@ The Dockerfile installs Chromium and its dependencies. If issues occur:
 docker-compose exec web playwright install chromium
 docker-compose restart
 ```
+
+Chromium's sandbox also requires the host and container runtime to permit
+unprivileged user namespaces. If the default seccomp profile blocks those
+operations, configure a restrictive profile that permits the required
+user-namespace operations; do not disable Chromium's sandbox.
 
 ### Database migration
 
