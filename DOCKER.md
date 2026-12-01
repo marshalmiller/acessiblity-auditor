@@ -63,10 +63,10 @@ http://localhost:5000
 
 Instead of building locally, you can use pre-built images from GitHub Container Registry:
 
-### 1. Pull the latest image
+### 1. Pull the published image by digest
 
 ```bash
-docker pull ghcr.io/marshalmiller/acessiblity-auditor:latest
+docker pull ghcr.io/marshalmiller/acessiblity-auditor@sha256:92de62aa9a6943892aaf372d46e65bfee04b1d9d08cd211455e8bbd580270d67
 ```
 
 ### 2. Run with Docker
@@ -85,7 +85,7 @@ docker run -d \
   -p 5000:5000 \
   -v $(pwd)/instance:/app/instance \
   -e SECRET_KEY="$SECRET_KEY" \
-  ghcr.io/marshalmiller/acessiblity-auditor:latest
+  ghcr.io/marshalmiller/acessiblity-auditor@sha256:92de62aa9a6943892aaf372d46e65bfee04b1d9d08cd211455e8bbd580270d67
 ```
 
 Set `SECRET_KEY` in your shell to a securely generated value before running this
@@ -100,13 +100,15 @@ docker-compose -f docker-compose.ghcr.yml up -d
 
 Alternatively, update your `docker-compose.yml` by replacing the `build: .` line with:
 ```yaml
-image: ghcr.io/marshalmiller/acessiblity-auditor:latest
+image: ghcr.io/marshalmiller/acessiblity-auditor@sha256:92de62aa9a6943892aaf372d46e65bfee04b1d9d08cd211455e8bbd580270d67
 ```
 
 Available tags:
-- `latest` - Latest build from main branch
 - `v1.0.0`, `v1.0`, `v1` - Semantic version tags
 - `main-<sha>` - Specific commit from main branch
+
+Update the digest when intentionally upgrading the image; do not use a mutable
+tag for production deployments.
 
 ## Management Commands
 
