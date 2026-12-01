@@ -4,6 +4,10 @@ services:
   web:
     build: .
     container_name: accessibility-auditor
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "5000:5000"
     volumes:
@@ -13,7 +17,7 @@ services:
       - auditor-uploads:/tmp/accessibility_uploads
     environment:
       - FLASK_APP=app.py
-      - SECRET_KEY=${SECRET_KEY:-dev-secret-change-in-production}
+      - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY to a secure unique value}
       - DATABASE_URL=sqlite:///audits.db
     restart: unless-stopped
     healthcheck:

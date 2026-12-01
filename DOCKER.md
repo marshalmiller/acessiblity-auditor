@@ -16,14 +16,29 @@ git clone https://github.com/marshalmiller/acessiblity-auditor.git
 cd acessiblity-auditor
 ```
 
-### 2. Set up environment variables (optional)
+### 2. Set up environment variables
 
 ```bash
 cp .env.example .env
-# Edit .env and set a secure SECRET_KEY
+# Generate a key, then edit .env and set SECRET_KEY to that value
+python -c "import secrets; print(secrets.token_hex(32))"
 ```
 
+The application requires a non-empty, unique `SECRET_KEY`. If upgrading, replace
+any old example key in `.env`; the previously published defaults are rejected.
+Keep the same key across workers and restarts, and keep it private.
+
 ### 3. Build and run with Docker Compose
+
+The container runs as UID 10001. Create the bind-mounted database directory
+and make it writable by that user:
+
+```bash
+mkdir -p instance
+sudo chown -R 10001:10001 instance
+```
+
+Then start the application:
 
 ```bash
 docker-compose up -d
@@ -33,6 +48,9 @@ This will:
 - Build the Docker image
 - Start the application on http://localhost:5000
 - Create a volume for database persistence
+
+Uploaded HTML is audited without external network requests, so externally hosted
+assets are not loaded during those audits.
 
 ### 4. Access the application
 
@@ -53,14 +71,25 @@ docker pull ghcr.io/marshalmiller/acessiblity-auditor:latest
 
 ### 2. Run with Docker
 
+Prepare the database directory for the container's non-root user:
+```bash
+mkdir -p instance
+sudo chown -R 10001:10001 instance
+```
+
 ```bash
 docker run -d \
   --name accessibility-auditor \
+  --cap-drop=ALL \
+  --security-opt no-new-privileges:true \
   -p 5000:5000 \
   -v $(pwd)/instance:/app/instance \
-  -e SECRET_KEY="your-secret-key-here" \
+  -e SECRET_KEY="$SECRET_KEY" \
   ghcr.io/marshalmiller/acessiblity-auditor:latest
 ```
+
+Set `SECRET_KEY` in your shell to a securely generated value before running this
+command. Docker Compose reads it from your shell or `.env`.
 
 ### 3. Or use with Docker Compose
 
@@ -137,6 +166,24 @@ SECRET_KEY=your-generated-key-here
 
 The SQLite database is stored in the `./instance` folder on your host machine, which is mounted as a volume. This ensures your audit data persists across container restarts.
 
+## Security Event Logging
+
+The application appends JSON lines to `instance/security-events.jsonl` by default,
+independently of the audit database. Set `AUDIT_LOG_PATH` to an absolute writable
+file path to use a different location. Persist that location outside the container
+and forward it to a protected, append-only log service with appropriate retention;
+the local file itself is not tamper-proof and must be monitored and rotated.
+The default Compose instance mount persists the file. Gunicorn's normal logs
+remain available through `docker-compose logs`.
+
+Events record UTC timestamps, request IDs, the direct peer IP, HTTP method, route
+pattern, audit ID (when present), status, and action outcome. Action attempts are
+recorded before deletion, auditing, rerunning, or conversion; HTTP errors are also
+recorded. URLs, query strings, filenames, file contents, and error messages are not
+included. The peer IP is the proxy's address when behind a reverse proxy; forwarded
+headers are not trusted. An unavailable log prevents these actions from starting,
+and subsequent write failures are reported in the application error log.
+
 ## Production Deployment
 
 For production:
@@ -184,6 +231,11 @@ The Dockerfile installs Chromium and its dependencies. If issues occur:
 docker-compose exec web playwright install chromium
 docker-compose restart
 ```
+
+Chromium's sandbox also requires the host and container runtime to permit
+unprivileged user namespaces. If the default seccomp profile blocks those
+operations, configure a restrictive profile that permits the required
+user-namespace operations; do not disable Chromium's sandbox.
 
 ### Database migration
 
