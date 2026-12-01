@@ -27,6 +27,8 @@ The Markdown converter uses Jina AI Reader API to transform web pages into clean
 - Portable and editable
 - Compatible with documentation tools
 
+Conversion requires your consent to send the full URL to the third-party Jina AI Reader (r.jina.ai), which fetches the page from its own network. This includes internal hostnames and any sensitive information in the URL, such as query parameters or credentials. Do not consent if the URL should not be shared with Jina.
+
 The built-in cheat sheet provides quick reference for Markdown syntax and accessibility tips.
 
 ## Standards
