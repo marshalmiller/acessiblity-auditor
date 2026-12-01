@@ -7,6 +7,7 @@ PyMuPDF (for PDF documents), and python-docx (for Word documents).
 import json
 import os
 import re
+import secrets
 import tempfile
 import uuid
 from datetime import datetime, timezone
@@ -22,11 +23,13 @@ from flask import (
     redirect,
     render_template,
     request,
+    session,
     url_for,
 )
 from flask_sqlalchemy import SQLAlchemy
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
+from sqlalchemy import inspect, text
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
@@ -37,6 +40,16 @@ if not secret_key or secret_key in {
 }:
     raise RuntimeError("SECRET_KEY must be set to a secure, unique value")
 app.config["SECRET_KEY"] = secret_key
+auth_username = os.environ.get("AUDITOR_USERNAME")
+auth_password = os.environ.get("AUDITOR_PASSWORD")
+if not auth_username or not auth_password or len(auth_password) < 16:
+    raise RuntimeError(
+        "AUDITOR_USERNAME and an AUDITOR_PASSWORD of at least 16 characters must be set"
+    )
+app.config["AUDITOR_USERNAME"] = auth_username
+app.config["AUDITOR_PASSWORD"] = auth_password
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
     "DATABASE_URL", "sqlite:///audits.db"
 )
@@ -57,6 +70,17 @@ db = SQLAlchemy(app)
 def add_content_security_policy(response):
     response.headers["Content-Security-Policy"] = "script-src 'self'; object-src 'none'; base-uri 'self'"
     return response
+
+
+def _csrf_token() -> str:
+    if "csrf_token" not in session:
+        session["csrf_token"] = secrets.token_urlsafe(32)
+    return session["csrf_token"]
+
+
+@app.context_processor
+def inject_csrf_token():
+    return {"csrf_token": _csrf_token}
 
 
 SECURITY_ACTIONS = {
@@ -104,6 +128,32 @@ def _log_security_action():
         if not _write_security_event("action_attempt"):
             g.security_action = False
             return "Security logging unavailable", 503
+    if request.endpoint not in {"health_check", "static"}:
+        authorization = request.authorization
+        username = (authorization.username or "") if authorization else ""
+        password = (authorization.password or "") if authorization else ""
+        if not (
+            secrets.compare_digest(
+                username.encode("utf-8"),
+                app.config["AUDITOR_USERNAME"].encode("utf-8"),
+            )
+            and secrets.compare_digest(
+                password.encode("utf-8"),
+                app.config["AUDITOR_PASSWORD"].encode("utf-8"),
+            )
+        ):
+            return (
+                "Authentication required",
+                401,
+                {"WWW-Authenticate": 'Basic realm="Accessibility Auditor", charset="UTF-8"'},
+            )
+        g.audit_owner = username
+    if request.method == "POST" and app.config.get("WTF_CSRF_ENABLED", True):
+        token = session.get("csrf_token", "")
+        submitted_token = request.form.get("csrf_token", "")
+        if not token or not secrets.compare_digest(token, submitted_token):
+            g.security_outcome = "rejected"
+            return "Invalid or missing CSRF token", 400
 
 
 @app.after_request
@@ -133,6 +183,7 @@ class Audit(db.Model):
     __tablename__ = "audits"
 
     id = db.Column(db.Integer, primary_key=True)
+    owner = db.Column(db.String(255), nullable=False, default=auth_username)
     target = db.Column(db.String(2048), nullable=False)
     audit_type = db.Column(db.String(20), nullable=False)  # "url", "pdf", "html"
     created_at = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
@@ -170,7 +221,7 @@ class Audit(db.Model):
         # Get all audits in the chain
         history = [root]
         history.extend(
-            Audit.query.filter_by(parent_audit_id=root.id)
+            Audit.query.filter_by(parent_audit_id=root.id, owner=self.owner)
             .order_by(Audit.created_at.asc())
             .all()
         )
@@ -769,6 +820,7 @@ def _save_audit(target: str, audit_type: str, results: dict | None, error: str |
     audit = Audit(
         target=target,
         audit_type=audit_type,
+        owner=app.config["AUDITOR_USERNAME"],
         parent_audit_id=parent_audit_id,
         rerun_number=rerun_number,
     )
@@ -851,7 +903,12 @@ def convert_to_markdown(url: str) -> dict:
 
 @app.route("/", methods=["GET"])
 def index():
-    audits = Audit.query.order_by(Audit.created_at.desc()).limit(50).all()
+    audits = (
+        Audit.query.filter_by(owner=g.audit_owner)
+        .order_by(Audit.created_at.desc())
+        .limit(50)
+        .all()
+    )
     return render_template("index.html", audits=audits)
 
 
@@ -859,6 +916,12 @@ def index():
 def health_check():
     """Health check endpoint for Docker and monitoring."""
     return {"status": "healthy", "service": "accessibility-auditor"}, 200
+
+
+def _owned_audit_or_404(audit_id: int) -> Audit:
+    return db.first_or_404(
+        db.select(Audit).filter_by(id=audit_id, owner=g.audit_owner)
+    )
 
 
 @app.route("/audit/url", methods=["POST"])
@@ -938,7 +1001,7 @@ def audit_file():
 
 @app.route("/audit/<int:audit_id>")
 def audit_detail(audit_id: int):
-    audit = db.get_or_404(Audit, audit_id)
+    audit = _owned_audit_or_404(audit_id)
     results = audit.results()
     history = audit.get_audit_history()
     return render_template("audit_detail.html", audit=audit, results=results, history=history)
@@ -947,13 +1010,15 @@ def audit_detail(audit_id: int):
 @app.route("/audit/<int:audit_id>/rerun", methods=["POST"])
 def rerun_audit(audit_id: int):
     """Rerun an audit with the same target and type, linking to the original."""
-    original_audit = db.get_or_404(Audit, audit_id)
+    original_audit = _owned_audit_or_404(audit_id)
     
     # Get the root audit to maintain a single chain
     root_audit = original_audit.get_root_audit()
     
     # Calculate the next rerun number
-    existing_reruns = Audit.query.filter_by(parent_audit_id=root_audit.id).count()
+    existing_reruns = Audit.query.filter_by(
+        parent_audit_id=root_audit.id, owner=g.audit_owner
+    ).count()
     next_rerun_number = existing_reruns + 1
     
     # Rerun based on audit type
@@ -1027,7 +1092,7 @@ def convert_url_to_markdown():
 @app.route("/audit/<int:audit_id>/convert-markdown", methods=["POST"])
 def convert_audit_to_markdown(audit_id: int):
     """Convert an audited URL to markdown."""
-    audit = db.get_or_404(Audit, audit_id)
+    audit = _owned_audit_or_404(audit_id)
     
     if audit.audit_type != "url":
         g.security_outcome = "rejected"
@@ -1046,7 +1111,7 @@ def convert_audit_to_markdown(audit_id: int):
 
 @app.route("/audit/<int:audit_id>/delete", methods=["POST"])
 def delete_audit(audit_id: int):
-    audit = db.get_or_404(Audit, audit_id)
+    audit = _owned_audit_or_404(audit_id)
     db.session.delete(audit)
     db.session.commit()
     flash("Audit deleted.", "info")
@@ -1060,7 +1125,16 @@ def delete_audit(audit_id: int):
 
 with app.app_context():
     db.create_all()
+    audit_columns = {column["name"] for column in inspect(db.engine).get_columns("audits")}
+    if "owner" not in audit_columns:
+        with db.engine.begin() as connection:
+            connection.execute(text("ALTER TABLE audits ADD COLUMN owner VARCHAR(255)"))
+    with db.engine.begin() as connection:
+        connection.execute(
+            text("UPDATE audits SET owner = :owner WHERE owner IS NULL"),
+            {"owner": app.config["AUDITOR_USERNAME"]},
+        )
 
 if __name__ == "__main__":
     debug_mode = os.environ.get("FLASK_DEBUG", "0") == "1"
-    app.run(debug=debug_mode, host="0.0.0.0", port=5000)
+    app.run(debug=debug_mode, host=os.environ.get("HOST", "127.0.0.1"), port=5000)

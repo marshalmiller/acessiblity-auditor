@@ -22,7 +22,7 @@ fi
 if [ ! -f .env ]; then
     echo "📝 Creating .env file..."
     cp .env.example .env
-    echo "⚠️  Please edit .env and set a secure SECRET_KEY for production!"
+    echo "⚠️  Edit .env and set SECRET_KEY, AUDITOR_USERNAME, and a 16+ character AUDITOR_PASSWORD."
     echo ""
 fi
 

@@ -22,11 +22,17 @@ cd acessiblity-auditor
 cp .env.example .env
 # Generate a key, then edit .env and set SECRET_KEY to that value
 python -c "import secrets; print(secrets.token_hex(32))"
+# Generate a password, then set AUDITOR_USERNAME and AUDITOR_PASSWORD in .env
+python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
 The application requires a non-empty, unique `SECRET_KEY`. If upgrading, replace
 any old example key in `.env`; the previously published defaults are rejected.
 Keep the same key across workers and restarts, and keep it private.
+Set a unique `AUDITOR_USERNAME` and an `AUDITOR_PASSWORD` of at least 16
+characters. The application uses HTTP Basic authentication and restricts each
+audit record to its configured operator. The default Compose port is bound to
+localhost; use an authenticated HTTPS reverse proxy if remote access is needed.
 
 ### 3. Build and run with Docker Compose
 
@@ -82,14 +88,16 @@ docker run -d \
   --name accessibility-auditor \
   --cap-drop=ALL \
   --security-opt no-new-privileges:true \
-  -p 5000:5000 \
+  -p 127.0.0.1:5000:5000 \
   -v $(pwd)/instance:/app/instance \
   -e SECRET_KEY="$SECRET_KEY" \
+  -e AUDITOR_USERNAME="$AUDITOR_USERNAME" \
+  -e AUDITOR_PASSWORD="$AUDITOR_PASSWORD" \
   ghcr.io/marshalmiller/acessiblity-auditor:latest
 ```
 
-Set `SECRET_KEY` in your shell to a securely generated value before running this
-command. Docker Compose reads it from your shell or `.env`.
+Set `SECRET_KEY`, `AUDITOR_USERNAME`, and `AUDITOR_PASSWORD` before running
+this command. Docker Compose reads them from your shell or `.env`.
 
 ### 3. Or use with Docker Compose
 
@@ -147,8 +155,10 @@ docker-compose down -v
 Edit `docker-compose.yml` and modify the ports section:
 ```yaml
 ports:
-  - "8080:5000"  # Change 8080 to your desired port
+  - "127.0.0.1:8080:5000"  # Change 8080 to your desired local port
 ```
+Keep the host address on loopback unless access is protected by a trusted
+authenticated HTTPS reverse proxy.
 
 ### Generate a Secure Secret Key
 
@@ -189,13 +199,14 @@ and subsequent write failures are reported in the application error log.
 For production:
 
 1. **Always set a secure SECRET_KEY** in your `.env` file
-2. **Use a reverse proxy** (nginx, Caddy, Traefik) for HTTPS
-3. **Increase workers** in Dockerfile if needed:
+2. **Set AUDITOR_USERNAME and a unique AUDITOR_PASSWORD** in your `.env` file
+3. **Use a reverse proxy** (nginx, Caddy, Traefik) for HTTPS and remote access
+4. **Increase workers** in Dockerfile if needed:
    ```dockerfile
    CMD ["gunicorn", "--bind", "0.0.0.0:5000", "--workers", "4", "--timeout", "120", "app:app"]
    ```
-4. **Set up monitoring** and logging
-5. **Regular backups** of the `instance/` folder
+5. **Set up monitoring** and logging
+6. **Regular backups** of the `instance/` folder
 
 ## Troubleshooting
 

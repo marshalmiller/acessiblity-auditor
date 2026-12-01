@@ -221,10 +221,12 @@
   
   {% if audit.audit_type == "url" %}
     <form action="{{ url_for('rerun_audit', audit_id=audit.id) }}" method="POST" style="display:inline;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <button type="submit" class="btn btn-primary">🔄 Rerun Audit</button>
     </form>
     
     <form action="{{ url_for('convert_audit_to_markdown', audit_id=audit.id) }}" method="POST" style="display:inline;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <button type="submit" class="btn btn-secondary">📝 Convert to Markdown</button>
     </form>
   {% endif %}
@@ -232,6 +234,7 @@
   <form action="{{ url_for('delete_audit', audit_id=audit.id) }}" method="POST"
         data-confirm="Delete this audit permanently?"
         style="display:inline;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <button type="submit" class="btn btn-danger-outline">Delete Audit</button>
   </form>
 </div>

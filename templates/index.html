@@ -15,6 +15,7 @@
   <section class="card" aria-labelledby="url-form-heading">
     <h2 id="url-form-heading">Check a Website URL</h2>
     <form action="{{ url_for('audit_url') }}" method="POST">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-group">
         <label for="url-input">Website URL</label>
         <input
@@ -38,6 +39,7 @@
   <section class="card" aria-labelledby="file-form-heading">
     <h2 id="file-form-heading">Check a File</h2>
     <form action="{{ url_for('audit_file') }}" method="POST" enctype="multipart/form-data">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-group">
         <label for="file-input">Upload PDF, HTML, or Word File</label>
         <input
@@ -61,6 +63,7 @@
   <section class="card" aria-labelledby="markdown-form-heading">
     <h2 id="markdown-form-heading">Convert to Markdown <span class="badge badge-info">Advanced</span></h2>
     <form action="{{ url_for('convert_url_to_markdown') }}" method="POST">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="form-group">
         <label for="markdown-url-input">Website URL</label>
         <input
@@ -172,6 +175,7 @@
                 <form action="{{ url_for('delete_audit', audit_id=audit.id) }}" method="POST"
                       style="display:inline;"
                       data-confirm="Delete this audit?">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                   <button type="submit" class="btn btn-sm btn-danger-outline"
                           aria-label="Delete audit for {{ audit.target | truncate(30) }}">
                     Delete
