@@ -2,6 +2,8 @@
 
 import json
 import os
+import secrets
+import subprocess
 import sys
 import tempfile
 from io import BytesIO
@@ -12,6 +14,8 @@ from bs4 import BeautifulSoup
 
 # Ensure the project root is on the path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+os.environ["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 
 from app import (
     Audit,
@@ -92,6 +96,40 @@ def sample_audit(client):
 # ---------------------------------------------------------------------------
 # Helper / Utility Tests
 # ---------------------------------------------------------------------------
+
+
+class TestSecretKey:
+    @pytest.mark.parametrize(
+        "key",
+        [None, "", "dev-secret-change-in-production", "dev-secret-key-change-in-production"],
+    )
+    def test_missing_or_known_key_prevents_startup(self, key):
+        env = os.environ.copy()
+        if key is None:
+            env.pop("SECRET_KEY", None)
+        else:
+            env["SECRET_KEY"] = key
+        result = subprocess.run(
+            [sys.executable, "-c", "import app"],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert "SECRET_KEY must be set to a secure, unique value" in result.stderr
+
+    def test_configured_key_is_used(self):
+        env = os.environ.copy()
+        env["SECRET_KEY"] = secrets.token_hex(32)
+        result = subprocess.run(
+            [sys.executable, "-c", "import os; from app import app; assert app.secret_key == os.environ['SECRET_KEY']"],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
 
 
 class TestHelpers:
