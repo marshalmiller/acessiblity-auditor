@@ -53,6 +53,12 @@ os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 
 db = SQLAlchemy(app)
 
+@app.after_request
+def add_content_security_policy(response):
+    response.headers["Content-Security-Policy"] = "script-src 'self'; object-src 'none'; base-uri 'self'"
+    return response
+
+
 SECURITY_ACTIONS = {
     "audit_url", "audit_file", "rerun_audit", "convert_url_to_markdown",
     "convert_audit_to_markdown", "delete_audit",
