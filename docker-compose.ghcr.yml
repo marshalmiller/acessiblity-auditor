@@ -15,7 +15,7 @@ services:
       - auditor-uploads:/tmp
     environment:
       - FLASK_APP=app.py
-      - SECRET_KEY=${SECRET_KEY:-dev-secret-key-change-in-production}
+      - SECRET_KEY=${SECRET_KEY:?Set SECRET_KEY to a secure unique value}
       - DATABASE_URL=sqlite:////app/instance/audits.db
     restart: unless-stopped
     healthcheck:

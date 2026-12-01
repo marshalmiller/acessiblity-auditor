@@ -2,7 +2,9 @@
 
 import json
 import os
+import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -16,6 +18,8 @@ from werkzeug.serving import make_server
 
 # Ensure the project root is on the path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+os.environ["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 
 from app import (
     Audit,
@@ -33,11 +37,12 @@ from app import (
 
 
 @pytest.fixture
-def client():
+def client(tmp_path, monkeypatch):
     """Create a test client with an in-memory database."""
     app.config["TESTING"] = True
     app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///:memory:"
     app.config["WTF_CSRF_ENABLED"] = False
+    monkeypatch.setitem(app.config, "AUDIT_LOG_PATH", str(tmp_path / "security-events.jsonl"))
 
     with app.app_context():
         db.create_all()
@@ -98,6 +103,40 @@ def sample_audit(client):
 # ---------------------------------------------------------------------------
 
 
+class TestSecretKey:
+    @pytest.mark.parametrize(
+        "key",
+        [None, "", "dev-secret-change-in-production", "dev-secret-key-change-in-production"],
+    )
+    def test_missing_or_known_key_prevents_startup(self, key):
+        env = os.environ.copy()
+        if key is None:
+            env.pop("SECRET_KEY", None)
+        else:
+            env["SECRET_KEY"] = key
+        result = subprocess.run(
+            [sys.executable, "-c", "import app"],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert "SECRET_KEY must be set to a secure, unique value" in result.stderr
+
+    def test_configured_key_is_used(self):
+        env = os.environ.copy()
+        env["SECRET_KEY"] = secrets.token_hex(32)
+        result = subprocess.run(
+            [sys.executable, "-c", "import os; from app import app; assert app.secret_key == os.environ['SECRET_KEY']"],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+
+
 class TestHelpers:
     def test_normalise_url_adds_https(self):
         assert _normalise_url("example.com") == "https://example.com"
@@ -149,6 +188,89 @@ class TestHelpers:
 # ---------------------------------------------------------------------------
 # Route Tests
 # ---------------------------------------------------------------------------
+
+class TestSecurityEvents:
+    @pytest.mark.parametrize(
+        "route,data",
+        [
+            ("/audit/url", {"url": "https://example.com/private?token=secret"}),
+            ("/audit/file", {"file": (BytesIO(b"private file contents"), "private.html")}),
+            ("/audit/{id}/rerun", {}),
+            ("/convert/url", {"url": "https://example.com/private?token=secret"}),
+            ("/audit/{id}/convert-markdown", {}),
+            ("/audit/{id}/delete", {}),
+        ],
+    )
+    @patch("app.convert_to_markdown", return_value={"markdown": "ok", "error": None})
+    @patch("app.check_html_accessibility", return_value={"violations": [], "passes": [], "incomplete": [], "inapplicable": []})
+    @patch("app.check_url_accessibility", return_value={"violations": [], "passes": [], "incomplete": [], "inapplicable": []})
+    def test_action_is_logged_without_sensitive_data(
+        self, mock_url, mock_html, mock_convert, client, sample_audit, route, data
+    ):
+        response = client.post(
+            route.format(id=sample_audit), data=data,
+            environ_overrides={"REMOTE_ADDR": "192.0.2.5", "HTTP_X_FORWARDED_FOR": "198.51.100.1"},
+        )
+        assert response.status_code in (200, 302)
+        with open(app.config["AUDIT_LOG_PATH"], encoding="utf-8") as log:
+            lines = log.readlines()
+        attempt, result = [json.loads(line) for line in lines]
+        assert [attempt["event"], result["event"]] == ["action_attempt", "action_result"]
+        assert attempt["request_id"] == result["request_id"]
+        assert attempt["source_ip"] == "192.0.2.5"
+        assert attempt["route"] == route.replace("{id}", "<int:audit_id>")
+        assert attempt["params"] == ({"audit_id": sample_audit} if "{id}" in route else {})
+        assert attempt["timestamp"].endswith("+00:00")
+        assert result["outcome"] == "completed"
+        assert result["status"] == response.status_code
+        assert "secret" not in "".join(lines)
+        assert "private" not in "".join(lines)
+
+    @patch("app.check_url_accessibility", side_effect=RuntimeError("secret error"))
+    def test_failed_and_rejected_actions_are_recorded(self, mock_check, client):
+        client.post("/audit/url", data={"url": ""})
+        client.post("/audit/url", data={"url": "https://example.com"})
+        client.post("/audit/999999/delete")
+        client.get("/unknown?token=secret")
+        with open(app.config["AUDIT_LOG_PATH"], encoding="utf-8") as log:
+            lines = log.readlines()
+        events = [json.loads(line) for line in lines]
+        assert [event.get("outcome") for event in events if event["event"] == "action_result"] == [
+            "rejected", "error", "rejected"
+        ]
+        assert events[-1]["event"] == "request_error"
+        assert events[-1]["status"] == 404
+        assert "secret" not in "".join(lines)
+
+    @patch("app._write_security_event", return_value=False)
+    def test_unavailable_log_blocks_deletion(self, mock_log, client, sample_audit):
+        assert client.post(f"/audit/{sample_audit}/delete").status_code == 503
+        with app.app_context():
+            assert db.session.get(Audit, sample_audit) is not None
+
+    def test_log_file_error_blocks_deletion(self, client, sample_audit, tmp_path):
+        app.config["AUDIT_LOG_PATH"] = str(tmp_path)
+        assert client.post(f"/audit/{sample_audit}/delete").status_code == 503
+        with app.app_context():
+            assert db.session.get(Audit, sample_audit) is not None
+
+    @patch("app.convert_to_markdown", return_value={"markdown": None, "error": "private error"})
+    def test_conversion_error_is_recorded(self, mock_convert, client):
+        client.post("/convert/url", data={"url": "https://example.com"})
+        with open(app.config["AUDIT_LOG_PATH"], encoding="utf-8") as log:
+            lines = log.readlines()
+        assert json.loads(lines[-1])["outcome"] == "error"
+        assert "private error" not in "".join(lines)
+
+    @patch("app.check_url_accessibility", side_effect=Exception("unexpected"))
+    def test_unhandled_error_is_recorded(self, mock_check, client, monkeypatch):
+        monkeypatch.setitem(app.config, "TESTING", False)
+        assert client.post("/audit/url", data={"url": "https://example.com"}).status_code == 500
+        with open(app.config["AUDIT_LOG_PATH"], encoding="utf-8") as log:
+            events = [json.loads(line) for line in log]
+        assert events[-1]["event"] == "action_result"
+        assert events[-1]["outcome"] == "error"
+        assert events[-1]["status"] == 500
 
 
 class TestMarkdownViewer:

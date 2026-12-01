@@ -8,6 +8,7 @@ import json
 import os
 import re
 import tempfile
+import uuid
 from datetime import datetime, timezone
 
 import fitz  # PyMuPDF
@@ -17,6 +18,7 @@ from docx import Document as DocxDocument
 from flask import (
     Flask,
     flash,
+    g,
     redirect,
     render_template,
     request,
@@ -28,13 +30,22 @@ from playwright.sync_api import sync_playwright
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-secret-change-in-production")
+secret_key = os.environ.get("SECRET_KEY")
+if not secret_key or secret_key in {
+    "dev-secret-change-in-production",
+    "dev-secret-key-change-in-production",
+}:
+    raise RuntimeError("SECRET_KEY must be set to a secure, unique value")
+app.config["SECRET_KEY"] = secret_key
 app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
     "DATABASE_URL", "sqlite:///audits.db"
 )
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 app.config["UPLOAD_FOLDER"] = os.path.join(tempfile.gettempdir(), "accessibility_uploads")
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16 MB max upload
+app.config["AUDIT_LOG_PATH"] = os.environ.get(
+    "AUDIT_LOG_PATH", os.path.join(app.instance_path, "security-events.jsonl")
+)
 
 ALLOWED_EXTENSIONS = {"pdf", "html", "htm", "docx"}
 
@@ -45,6 +56,65 @@ db = SQLAlchemy(app)
 @app.after_request
 def add_content_security_policy(response):
     response.headers["Content-Security-Policy"] = "script-src 'self'; object-src 'none'; base-uri 'self'"
+    return response
+
+
+SECURITY_ACTIONS = {
+    "audit_url", "audit_file", "rerun_audit", "convert_url_to_markdown",
+    "convert_audit_to_markdown", "delete_audit",
+}
+
+
+def _write_security_event(event: str, **fields) -> bool:
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event": event,
+        "request_id": g.security_request_id,
+        "source_ip": request.remote_addr,
+        "method": request.method,
+        "route": request.url_rule.rule if request.url_rule else None,
+        "params": {"audit_id": request.view_args["audit_id"]}
+        if request.view_args and "audit_id" in request.view_args else {},
+        **fields,
+    }
+    data = (json.dumps(record, ensure_ascii=True) + "\n").encode("utf-8")
+    try:
+        path = app.config["AUDIT_LOG_PATH"]
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            if os.write(fd, data) != len(data):
+                raise OSError("Incomplete security event write")
+        finally:
+            os.close(fd)
+    except OSError:
+        app.logger.exception("Failed to append security event")
+        return False
+    return True
+
+
+@app.before_request
+def _log_security_action():
+    g.security_request_id = uuid.uuid4().hex
+    g.security_action = False
+    if request.method == "POST" and request.endpoint in SECURITY_ACTIONS:
+        g.security_action = True
+        g.security_outcome = "completed"
+        if not _write_security_event("action_attempt"):
+            g.security_action = False
+            return "Security logging unavailable", 503
+
+
+@app.after_request
+def _log_security_response(response):
+    if getattr(g, "security_action", False):
+        outcome = "error" if response.status_code >= 500 else (
+            "rejected" if response.status_code >= 400 else g.security_outcome
+        )
+        _write_security_event("action_result", outcome=outcome, status=response.status_code)
+    elif response.status_code >= 400:
+        _write_security_event("request_error", status=response.status_code)
     return response
 
 
@@ -794,6 +864,7 @@ def health_check():
 def audit_url():
     url = request.form.get("url", "").strip()
     if not url:
+        g.security_outcome = "rejected"
         flash("Please enter a URL.", "warning")
         return redirect(url_for("index"))
 
@@ -803,6 +874,7 @@ def audit_url():
         results = check_url_accessibility(url)
         audit = _save_audit(url, "url", results, None)
     except (RuntimeError, PlaywrightTimeoutError, OSError, ValueError) as exc:
+        g.security_outcome = "error"
         audit = _save_audit(url, "url", None, str(exc))
         flash(f"Error checking {url}: {exc}", "danger")
         return redirect(url_for("index"))
@@ -813,15 +885,18 @@ def audit_url():
 @app.route("/audit/file", methods=["POST"])
 def audit_file():
     if "file" not in request.files:
+        g.security_outcome = "rejected"
         flash("No file part in the request.", "warning")
         return redirect(url_for("index"))
 
     uploaded_file = request.files["file"]
     if not uploaded_file or uploaded_file.filename == "":
+        g.security_outcome = "rejected"
         flash("No file selected.", "warning")
         return redirect(url_for("index"))
 
     if not allowed_file(uploaded_file.filename):
+        g.security_outcome = "rejected"
         flash("Unsupported file type. Please upload a PDF, HTML, or Word document.", "warning")
         return redirect(url_for("index"))
 
@@ -849,6 +924,7 @@ def audit_file():
 
         audit = _save_audit(filename, audit_type, results, None)
     except (RuntimeError, PlaywrightTimeoutError, OSError, ValueError, fitz.FileDataError, Exception) as exc:
+        g.security_outcome = "error"
         audit = _save_audit(filename, audit_type, None, str(exc))
         flash(f"Error processing {filename}: {exc}", "danger")
         return redirect(url_for("index"))
@@ -893,15 +969,19 @@ def rerun_audit(audit_id: int):
                 rerun_number=next_rerun_number
             )
         elif original_audit.audit_type == "pdf":
+            g.security_outcome = "rejected"
             flash("PDF re-auditing requires re-uploading the file.", "warning")
             return redirect(url_for("audit_detail", audit_id=audit_id))
         elif original_audit.audit_type == "docx":
+            g.security_outcome = "rejected"
             flash("Word document re-auditing requires re-uploading the file.", "warning")
             return redirect(url_for("audit_detail", audit_id=audit_id))
         elif original_audit.audit_type == "html":
+            g.security_outcome = "rejected"
             flash("HTML file re-auditing requires re-uploading the file.", "warning")
             return redirect(url_for("audit_detail", audit_id=audit_id))
         else:
+            g.security_outcome = "rejected"
             flash(f"Cannot rerun audit of type {original_audit.audit_type}.", "danger")
             return redirect(url_for("audit_detail", audit_id=audit_id))
         
@@ -909,6 +989,7 @@ def rerun_audit(audit_id: int):
         return redirect(url_for("audit_detail", audit_id=new_audit.id))
     
     except (RuntimeError, PlaywrightTimeoutError, OSError, ValueError) as exc:
+        g.security_outcome = "error"
         new_audit = _save_audit(
             original_audit.target,
             original_audit.audit_type,
@@ -927,6 +1008,7 @@ def convert_url_to_markdown():
     url = request.form.get("url", "").strip()
     
     if not url:
+        g.security_outcome = "rejected"
         flash("Please enter a URL to convert.", "warning")
         return redirect(url_for("index"))
     
@@ -934,6 +1016,7 @@ def convert_url_to_markdown():
     result = convert_to_markdown(url)
     
     if result["error"]:
+        g.security_outcome = "error"
         flash(result["error"], "danger")
         return redirect(url_for("index"))
     
@@ -946,12 +1029,14 @@ def convert_audit_to_markdown(audit_id: int):
     audit = db.get_or_404(Audit, audit_id)
     
     if audit.audit_type != "url":
+        g.security_outcome = "rejected"
         flash("Only URL audits can be converted to markdown.", "warning")
         return redirect(url_for("audit_detail", audit_id=audit_id))
     
     result = convert_to_markdown(audit.target)
     
     if result["error"]:
+        g.security_outcome = "error"
         flash(result["error"], "danger")
         return redirect(url_for("audit_detail", audit_id=audit_id))
     
