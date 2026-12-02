@@ -11,6 +11,11 @@ venv/
 ENV/
 env/
 
+# Environment files may contain secrets
+**/.env
+**/*.env
+**/.env.*
+
 # Database files (will be persisted via volume)
 instance/
 *.db
