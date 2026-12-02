@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from base64 import b64encode
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
@@ -21,6 +22,8 @@ from werkzeug.serving import make_server
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 os.environ["SECRET_KEY"] = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+os.environ.setdefault("AUDITOR_USERNAME", "test-admin")
+os.environ.setdefault("AUDITOR_PASSWORD", secrets.token_urlsafe(32))
 
 from app import (
     Audit,
@@ -50,6 +53,10 @@ def client(tmp_path, monkeypatch):
     with app.app_context():
         db.create_all()
         with app.test_client() as client:
+            credentials = b64encode(
+                f"{app.config['AUDITOR_USERNAME']}:{app.config['AUDITOR_PASSWORD']}".encode()
+            ).decode()
+            client.environ_base["HTTP_AUTHORIZATION"] = f"Basic {credentials}"
             yield client
         db.drop_all()
 
@@ -130,6 +137,8 @@ class TestSecretKey:
     def test_configured_key_is_used(self):
         env = os.environ.copy()
         env["SECRET_KEY"] = secrets.token_hex(32)
+        env["AUDITOR_USERNAME"] = "test-admin"
+        env["AUDITOR_PASSWORD"] = secrets.token_urlsafe(32)
         result = subprocess.run(
             [sys.executable, "-c", "import os; from app import app; assert app.secret_key == os.environ['SECRET_KEY']"],
             cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -138,6 +147,23 @@ class TestSecretKey:
             text=True,
         )
         assert result.returncode == 0, result.stderr
+
+
+class TestAuthenticationConfiguration:
+    def test_application_fails_closed_without_authentication_credentials(self):
+        env = os.environ.copy()
+        env["SECRET_KEY"] = secrets.token_hex(32)
+        env.pop("AUDITOR_USERNAME", None)
+        env.pop("AUDITOR_PASSWORD", None)
+        result = subprocess.run(
+            [sys.executable, "-c", "import app"],
+            cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode != 0
+        assert "AUDITOR_USERNAME and an AUDITOR_PASSWORD" in result.stderr
 
 
 class TestHelpers:
@@ -341,6 +367,24 @@ class TestSecurityEvents:
 
 class TestMarkdownConsent:
     @pytest.mark.parametrize("audit_route", [False, True])
+    @patch("app.convert_to_markdown", return_value={"markdown": "ok", "error": None})
+    def test_conversion_requires_consent_and_csrf(
+        self, mock_convert, client, sample_audit, monkeypatch, audit_route
+    ):
+        monkeypatch.setitem(app.config, "WTF_CSRF_ENABLED", True)
+        path = f"/audit/{sample_audit}" if audit_route else "/"
+        action = f"/audit/{sample_audit}/convert-markdown" if audit_route else "/convert/url"
+        soup = BeautifulSoup(client.get(path).data, "html.parser")
+        form = soup.find("form", action=action)
+        token = form.find("input", attrs={"name": "csrf_token"})["value"]
+        data = {"url": "https://example.com", "consent_jina": "yes"}
+        assert client.post(action, data=data).status_code == 400
+        mock_convert.assert_not_called()
+        data["csrf_token"] = token
+        assert client.post(action, data=data).status_code == 200
+        mock_convert.assert_called_once()
+
+    @pytest.mark.parametrize("audit_route", [False, True])
     def test_form_discloses_third_party_and_requires_consent(self, client, sample_audit, audit_route):
         path = f"/audit/{sample_audit}" if audit_route else "/"
         action = f"/audit/{sample_audit}/convert-markdown" if audit_route else "/convert/url"
@@ -446,7 +490,12 @@ class TestMarkdownViewer:
                     headless=True, executable_path=executable
                 )
                 try:
-                    page = browser.new_page()
+                    page = browser.new_context(
+                        http_credentials={
+                            "username": app.config["AUDITOR_USERNAME"],
+                            "password": app.config["AUDITOR_PASSWORD"],
+                        }
+                    ).new_page()
                     page.goto(f"http://127.0.0.1:{server.server_port}/")
                     path = (
                         f"/audit/{sample_audit}/convert-markdown"
@@ -532,6 +581,65 @@ class TestIndexRoute:
         response = client.get("/")
         assert response.status_code == 200
         assert b"example.com" in response.data
+
+
+class TestRequestSecurity:
+    def test_application_requires_authentication_but_health_is_public(self, client):
+        response = client.get("/", headers={"Authorization": "Basic d3Jvbmc6d3Jvbmc="})
+        assert response.status_code == 401
+        assert response.headers["WWW-Authenticate"].startswith("Basic ")
+        assert client.get("/health", headers={"Authorization": ""}).status_code == 200
+
+    def test_post_requires_valid_csrf_token(self, client, monkeypatch):
+        monkeypatch.setitem(app.config, "WTF_CSRF_ENABLED", True)
+        response = client.get("/")
+        token = BeautifulSoup(response.data, "html.parser").select_one(
+            'form[action="/audit/url"] input[name="csrf_token"]'
+        )["value"]
+
+        rejected = client.post("/audit/url", data={"url": "https://example.com"})
+        assert rejected.status_code == 400
+
+        mock_results = {
+            "violations": [],
+            "passes": [],
+            "incomplete": [],
+            "inapplicable": [],
+        }
+        with patch("app.check_url_accessibility", return_value=mock_results):
+            accepted = client.post(
+                "/audit/url",
+                data={"url": "https://example.com", "csrf_token": token},
+            )
+        assert accepted.status_code == 302
+
+    def test_delete_requires_valid_csrf_token(self, client, sample_audit, monkeypatch):
+        monkeypatch.setitem(app.config, "WTF_CSRF_ENABLED", True)
+        response = client.post(f"/audit/{sample_audit}/delete")
+        assert response.status_code == 400
+
+        with app.app_context():
+            assert db.session.get(Audit, sample_audit) is not None
+
+    def test_audits_are_scoped_to_the_configured_owner(self, client):
+        with app.app_context():
+            audit = Audit(
+                target="private.example",
+                audit_type="url",
+                status="success",
+                owner="another-operator",
+            )
+            db.session.add(audit)
+            db.session.commit()
+            audit_id = audit.id
+
+        assert client.get("/").status_code == 200
+        assert b"private.example" not in client.get("/").data
+        assert client.get(f"/audit/{audit_id}").status_code == 404
+        assert client.post(f"/audit/{audit_id}/delete").status_code == 404
+
+        with app.app_context():
+            assert db.session.get(Audit, audit_id) is not None
 
 
 class TestAuditUrlRoute:
