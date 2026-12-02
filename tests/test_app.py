@@ -12,6 +12,7 @@ from io import BytesIO
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 from werkzeug.serving import make_server
@@ -303,11 +304,29 @@ class TestSecurityEvents:
 
     @patch("app.convert_to_markdown", return_value={"markdown": None, "error": "private error"})
     def test_conversion_error_is_recorded(self, mock_convert, client):
-        client.post("/convert/url", data={"url": "https://example.com", "consent_jina": "yes"})
+        response = client.post(
+            "/convert/url", data={"url": "https://example.com", "consent_jina": "yes"},
+            follow_redirects=True
+        )
+        assert b"Unable to convert this page to Markdown. Please try again." in response.data
+        assert b"private error" not in response.data
         with open(app.config["AUDIT_LOG_PATH"], encoding="utf-8") as log:
             lines = log.readlines()
         assert json.loads(lines[-1])["outcome"] == "error"
         assert "private error" not in "".join(lines)
+
+    @patch("app.requests.get", side_effect=requests.ConnectionError("private resolver detail"))
+    def test_conversion_exception_is_logged_with_audit_id_but_not_flashed(
+        self, mock_get, client, sample_audit, caplog
+    ):
+        response = client.post(
+            f"/audit/{sample_audit}/convert-markdown", data={"consent_jina": "yes"},
+            follow_redirects=True
+        )
+        assert b"Unable to convert this page to Markdown. Please try again." in response.data
+        assert b"private resolver detail" not in response.data
+        assert f"audit_id={sample_audit}" in caplog.text
+        assert "private resolver detail" in caplog.text
 
     @patch("app.check_url_accessibility", side_effect=Exception("unexpected"))
     def test_unhandled_error_is_recorded(self, mock_check, client, monkeypatch):
@@ -369,7 +388,10 @@ class TestMarkdownConsent:
         path = f"/audit/{sample_audit}/convert-markdown" if audit_route else "/convert/url"
         response = client.post(path, data={"url": target, "consent_jina": "yes"})
         assert response.status_code == 200
-        mock_convert.assert_called_once_with(target)
+        if audit_route:
+            mock_convert.assert_called_once_with(target, audit_id=sample_audit)
+        else:
+            mock_convert.assert_called_once_with(target)
 
 
 class TestMarkdownViewer:
@@ -537,19 +559,25 @@ class TestAuditUrlRoute:
             assert audit.status == "success"
 
     @patch("app.check_url_accessibility")
-    def test_url_check_error_creates_error_audit(self, mock_check, client):
-        mock_check.side_effect = RuntimeError("Page timed out")
+    def test_url_check_error_creates_redacted_error_audit(self, mock_check, client, caplog):
+        mock_check.side_effect = RuntimeError("private resolver detail")
         response = client.post(
             "/audit/url",
             data={"url": "https://broken.example"},
             follow_redirects=True,
         )
         assert response.status_code == 200
-        assert b"Error checking" in response.data
+        assert b"The browser could not complete the audit." in response.data
+        assert b"private resolver detail" not in response.data
 
         with app.app_context():
             audit = Audit.query.first()
             assert audit.status == "error"
+            assert audit.error_message == "The browser could not complete the audit."
+            audit_id = audit.id
+
+        assert f"audit_id={audit_id}" in caplog.text
+        assert "private resolver detail" in caplog.text
 
     @patch("app.check_url_accessibility")
     def test_url_without_scheme_is_normalised(self, mock_check, client):
@@ -620,6 +648,27 @@ class TestAuditFileRoute:
             assert audit is not None
             assert audit.audit_type == "pdf"
 
+    @patch("app.check_html_accessibility", side_effect=ValueError("private parser detail"))
+    def test_file_error_creates_redacted_error_audit(self, mock_check, client, caplog):
+        data = {"file": (BytesIO(b"<html></html>"), "private.html")}
+        response = client.post(
+            "/audit/file",
+            data=data,
+            content_type="multipart/form-data",
+            follow_redirects=True,
+        )
+        assert b"The provided file or page could not be processed." in response.data
+        assert b"private parser detail" not in response.data
+
+        with app.app_context():
+            audit = Audit.query.first()
+            assert audit.status == "error"
+            assert audit.error_message == "The provided file or page could not be processed."
+            audit_id = audit.id
+
+        assert f"audit_id={audit_id}" in caplog.text
+        assert "private parser detail" in caplog.text
+
     @patch("app.check_pdf_accessibility")
     def test_same_filename_uploads_use_distinct_temporary_files(self, mock_check, client):
         uploaded_files = []
@@ -662,6 +711,43 @@ class TestAuditDetailRoute:
     def test_detail_404_for_missing(self, client):
         response = client.get("/audit/99999")
         assert response.status_code == 404
+
+    def test_detail_does_not_render_legacy_exception_text(self, client):
+        with app.app_context():
+            audit = Audit(
+                target="https://example.com",
+                audit_type="url",
+                status="error",
+                error_message="private resolver detail",
+            )
+            db.session.add(audit)
+            db.session.commit()
+            audit_id = audit.id
+
+        response = client.get(f"/audit/{audit_id}")
+        assert b"The audit could not be completed." in response.data
+        assert b"private resolver detail" not in response.data
+
+
+class TestRerunAuditRoute:
+    @patch("app.check_url_accessibility", side_effect=RuntimeError("private resolver detail"))
+    def test_rerun_failure_creates_redacted_error_audit(
+        self, mock_check, client, sample_audit, caplog
+    ):
+        response = client.post(
+            f"/audit/{sample_audit}/rerun", follow_redirects=True
+        )
+        assert b"The browser could not complete the audit." in response.data
+        assert b"private resolver detail" not in response.data
+
+        with app.app_context():
+            audit = Audit.query.filter_by(parent_audit_id=sample_audit).first()
+            assert audit.status == "error"
+            assert audit.error_message == "The browser could not complete the audit."
+            audit_id = audit.id
+
+        assert f"audit_id={audit_id}" in caplog.text
+        assert "private resolver detail" in caplog.text
 
 
 class TestDeleteAuditRoute:
