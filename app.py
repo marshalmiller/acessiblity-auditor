@@ -23,6 +23,7 @@ from flask import (
     Flask,
     flash,
     g,
+    has_request_context,
     redirect,
     render_template,
     request,
@@ -820,6 +821,30 @@ def _normalise_url(url: str) -> str:
     return url
 
 
+def _audit_error_message(exc: Exception) -> str:
+    if isinstance(exc, PlaywrightTimeoutError):
+        return "The page took too long to load."
+    if isinstance(exc, (fitz.FileDataError, ValueError)):
+        return "The provided file or page could not be processed."
+    if isinstance(exc, OSError):
+        return "A required file or resource could not be accessed."
+    if isinstance(exc, RuntimeError):
+        return "The browser could not complete the audit."
+    return "The audit could not be completed due to an unexpected error."
+
+
+def _log_exception_details(message: str, exc: Exception, audit_id: int | None = None) -> None:
+    request_id = getattr(g, "security_request_id", None) if has_request_context() else None
+    app.logger.error(
+        "%s (audit_id=%s, request_id=%s, exception_type=%s)",
+        message,
+        audit_id,
+        request_id,
+        type(exc).__name__,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+
+
 def _save_audit(target: str, audit_type: str, results: dict | None, error: str | None, 
                 parent_audit_id: int | None = None, rerun_number: int = 0) -> Audit:
     """Persist an audit to the database and return the model instance."""
@@ -850,6 +875,10 @@ def _save_audit(target: str, audit_type: str, results: dict | None, error: str |
     return audit
 
 
+class MarkdownResponseTooLarge(ValueError):
+    pass
+
+
 async def _fetch_markdown(url: str) -> str:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -863,11 +892,11 @@ async def _fetch_markdown(url: str) -> str:
             async for chunk in response.content.iter_chunked(65536):
                 content.extend(chunk)
                 if len(content) > 4 * 1024 * 1024:
-                    raise ValueError("Jina AI Reader response is too large.")
+                    raise MarkdownResponseTooLarge("Jina AI Reader response is too large.")
             return content.decode(response.charset or "utf-8", errors="replace")
 
 
-def convert_to_markdown(url: str) -> dict:
+def convert_to_markdown(url: str, audit_id: int | None = None) -> dict:
     """Convert a URL to markdown using Jina AI Reader API.
     
     Returns a dict with 'markdown' content and 'error' if any.
@@ -885,25 +914,35 @@ def convert_to_markdown(url: str) -> dict:
             "markdown": markdown,
             "error": None
         }
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
+        _log_exception_details("Markdown conversion timed out", exc, audit_id)
         return {
             "markdown": None,
             "error": "Request timed out. The page may be too large or slow to respond."
         }
     except aiohttp.ClientResponseError as exc:
+        _log_exception_details("Markdown conversion returned an HTTP error", exc, audit_id)
         return {
             "markdown": None,
-            "error": f"HTTP error {exc.status}: Unable to convert URL."
+            "error": "The page returned an error and could not be converted."
         }
     except aiohttp.ClientError as exc:
+        _log_exception_details("Markdown conversion request failed", exc, audit_id)
         return {
             "markdown": None,
-            "error": f"Failed to convert URL to markdown: {str(exc)}"
+            "error": "Unable to retrieve the page for conversion."
+        }
+    except MarkdownResponseTooLarge as exc:
+        _log_exception_details("Markdown conversion response too large", exc, audit_id)
+        return {
+            "markdown": None,
+            "error": "Jina AI Reader response is too large."
         }
     except Exception as exc:
+        _log_exception_details("Markdown conversion failed", exc, audit_id)
         return {
             "markdown": None,
-            "error": f"Unexpected error during conversion: {str(exc)}"
+            "error": "An unexpected error occurred while converting the page."
         }
 
 
@@ -940,8 +979,10 @@ def audit_url():
         audit = _save_audit(url, "url", results, None)
     except (RuntimeError, PlaywrightTimeoutError, OSError, ValueError) as exc:
         g.security_outcome = "error"
-        audit = _save_audit(url, "url", None, str(exc))
-        flash(f"Error checking {url}: {exc}", "danger")
+        error_message = _audit_error_message(exc)
+        audit = _save_audit(url, "url", None, error_message)
+        _log_exception_details("URL audit failed", exc, audit.id)
+        flash(error_message, "danger")
         return redirect(url_for("index"))
 
     return redirect(url_for("audit_detail", audit_id=audit.id))
@@ -991,8 +1032,10 @@ def audit_file():
         audit = _save_audit(filename, audit_type, results, None)
     except (RuntimeError, PlaywrightTimeoutError, OSError, ValueError, fitz.FileDataError, Exception) as exc:
         g.security_outcome = "error"
-        audit = _save_audit(filename, audit_type, None, str(exc))
-        flash(f"Error processing {filename}: {exc}", "danger")
+        error_message = _audit_error_message(exc)
+        audit = _save_audit(filename, audit_type, None, error_message)
+        _log_exception_details("File audit failed", exc, audit.id)
+        flash(error_message, "danger")
         return redirect(url_for("index"))
     finally:
         if os.path.exists(tmp_path):
@@ -1057,15 +1100,17 @@ def rerun_audit(audit_id: int):
     
     except (RuntimeError, PlaywrightTimeoutError, OSError, ValueError) as exc:
         g.security_outcome = "error"
+        error_message = _audit_error_message(exc)
         new_audit = _save_audit(
             original_audit.target,
             original_audit.audit_type,
             None,
-            str(exc),
+            error_message,
             parent_audit_id=root_audit.id,
             rerun_number=next_rerun_number
         )
-        flash(f"Error during rerun: {exc}", "danger")
+        _log_exception_details("Audit rerun failed", exc, new_audit.id)
+        flash(error_message, "danger")
         return redirect(url_for("audit_detail", audit_id=new_audit.id))
 
 
@@ -1085,7 +1130,7 @@ def convert_url_to_markdown():
     
     if result["error"]:
         g.security_outcome = "error"
-        flash(result["error"], "danger")
+        flash("Unable to convert this page to Markdown. Please try again.", "danger")
         return redirect(url_for("index"))
     
     return render_template("markdown_viewer.html", url=url, markdown=result["markdown"])
@@ -1102,11 +1147,11 @@ def convert_audit_to_markdown(audit_id: int):
         flash("Only URL audits can be converted to markdown.", "warning")
         return redirect(url_for("audit_detail", audit_id=audit_id))
     
-    result = convert_to_markdown(audit.target)
+    result = convert_to_markdown(audit.target, audit_id=audit.id)
     
     if result["error"]:
         g.security_outcome = "error"
-        flash(result["error"], "danger")
+        flash("Unable to convert this page to Markdown. Please try again.", "danger")
         return redirect(url_for("audit_detail", audit_id=audit_id))
     
     return render_template("markdown_viewer.html", url=audit.target, markdown=result["markdown"], audit_id=audit_id)
