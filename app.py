@@ -1047,7 +1047,12 @@ def convert_url_to_markdown():
         g.security_outcome = "rejected"
         flash("Please enter a URL to convert.", "warning")
         return redirect(url_for("index"))
-    
+
+    if request.form.get("consent_jina") != "yes":
+        g.security_outcome = "rejected"
+        flash("Please agree to send the URL to Jina AI Reader before converting.", "warning")
+        return redirect(url_for("index"))
+
     url = _normalise_url(url)
     result = convert_to_markdown(url)
     
@@ -1068,7 +1073,11 @@ def convert_audit_to_markdown(audit_id: int):
         g.security_outcome = "rejected"
         flash("Only URL audits can be converted to markdown.", "warning")
         return redirect(url_for("audit_detail", audit_id=audit_id))
-    
+    if request.form.get("consent_jina") != "yes":
+        g.security_outcome = "rejected"
+        flash("Please agree to send the URL to Jina AI Reader before converting.", "warning")
+        return redirect(url_for("audit_detail", audit_id=audit_id))
+
     result = convert_to_markdown(audit.target, audit_id=audit.id)
     
     if result["error"]:
