@@ -56,7 +56,7 @@ Pre-built images are automatically published to GitHub Container Registry on eve
 
 **Quick Start with Pre-built Image:**
 ```bash
-docker pull ghcr.io/marshalmiller/acessiblity-auditor:latest
+docker pull ghcr.io/marshalmiller/acessiblity-auditor@sha256:92de62aa9a6943892aaf372d46e65bfee04b1d9d08cd211455e8bbd580270d67
 docker-compose -f docker-compose.ghcr.yml up -d
 ```
 

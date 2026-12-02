@@ -44,6 +44,19 @@ mkdir -p instance
 sudo chown -R 10001:10001 instance
 ```
 
+For an existing installation, the recursive `chown` above also updates the
+database and security log created by older root-running containers. An existing
+uploads volume may likewise need its ownership updated once before starting:
+
+```bash
+docker-compose run --rm --no-deps --user 0 --cap-add CHOWN \
+  --cap-add DAC_OVERRIDE --entrypoint chown web \
+  -R 10001:10001 /tmp/accessibility_uploads
+```
+
+For the pre-built image Compose file, add `-f docker-compose.ghcr.yml` to the
+command. Newly created uploads volumes inherit the image directory's ownership.
+
 Then start the application:
 
 ```bash
@@ -69,10 +82,10 @@ http://localhost:5000
 
 Instead of building locally, you can use pre-built images from GitHub Container Registry:
 
-### 1. Pull the latest image
+### 1. Pull the published image by digest
 
 ```bash
-docker pull ghcr.io/marshalmiller/acessiblity-auditor:latest
+docker pull ghcr.io/marshalmiller/acessiblity-auditor@sha256:92de62aa9a6943892aaf372d46e65bfee04b1d9d08cd211455e8bbd580270d67
 ```
 
 ### 2. Run with Docker
@@ -93,7 +106,7 @@ docker run -d \
   -e SECRET_KEY="$SECRET_KEY" \
   -e AUDITOR_USERNAME="$AUDITOR_USERNAME" \
   -e AUDITOR_PASSWORD="$AUDITOR_PASSWORD" \
-  ghcr.io/marshalmiller/acessiblity-auditor:latest
+  ghcr.io/marshalmiller/acessiblity-auditor@sha256:92de62aa9a6943892aaf372d46e65bfee04b1d9d08cd211455e8bbd580270d67
 ```
 
 Set `SECRET_KEY`, `AUDITOR_USERNAME`, and `AUDITOR_PASSWORD` before running
@@ -108,15 +121,23 @@ docker-compose -f docker-compose.ghcr.yml up -d
 
 Alternatively, update your `docker-compose.yml` by replacing the `build: .` line with:
 ```yaml
-image: ghcr.io/marshalmiller/acessiblity-auditor:latest
+image: ghcr.io/marshalmiller/acessiblity-auditor@sha256:92de62aa9a6943892aaf372d46e65bfee04b1d9d08cd211455e8bbd580270d67
 ```
 
 Available tags:
-- `latest` - Latest build from main branch
 - `v1.0.0`, `v1.0`, `v1` - Semantic version tags
 - `main-<sha>` - Specific commit from main branch
 
+Update the digest when intentionally upgrading the image; do not use a mutable
+tag for production deployments.
+
 ## Management Commands
+
+To verify a locally built production image, run:
+```bash
+docker build -t accessibility-auditor-test .
+AUDITOR_TEST_IMAGE=accessibility-auditor-test python -m unittest discover -s tests -p test_container.py -v
+```
 
 ### Start the application
 ```bash
@@ -223,10 +244,10 @@ Change the port in `docker-compose.yml` or stop the service using port 5000.
 
 ### Chromium browser issues
 
-The Dockerfile installs Chromium and its dependencies. If issues occur:
+The Dockerfile installs Chromium and its dependencies. If issues occur, rebuild
+the image rather than installing browsers as the non-root runtime user:
 ```bash
-docker-compose exec web playwright install chromium
-docker-compose restart
+docker-compose up -d --build
 ```
 
 Chromium's sandbox also requires the host and container runtime to permit

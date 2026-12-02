@@ -6,7 +6,7 @@ version: '3.8'
 
 services:
   web:
-    image: ghcr.io/marshalmiller/acessiblity-auditor:latest
+    image: ghcr.io/marshalmiller/acessiblity-auditor@sha256:92de62aa9a6943892aaf372d46e65bfee04b1d9d08cd211455e8bbd580270d67
     container_name: accessibility-auditor
     cap_drop:
       - ALL
