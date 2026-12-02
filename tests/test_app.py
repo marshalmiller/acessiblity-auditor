@@ -1105,11 +1105,14 @@ class TestDocumentParserLimits:
 
         docx_path = tmp_path / "small.docx"
         docx = DocxDocument()
-        docx.add_paragraph("Accessible document")
         docx.save(docx_path)
 
         assert "violations" in _run_document_parser("pdf", str(pdf_path))
-        assert "violations" in _run_document_parser("docx", str(docx_path))
+        docx_results = _run_document_parser("docx", str(docx_path))
+        assert any(
+            violation["id"] == "docx-content"
+            for violation in docx_results["violations"]
+        )
 
     def test_parser_timeout_is_reported_as_a_controlled_error(self, monkeypatch, tmp_path):
         monkeypatch.setattr(app_module, "DOCUMENT_PARSER_TIMEOUT", 0)
