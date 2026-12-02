@@ -225,8 +225,12 @@
       <button type="submit" class="btn btn-primary">🔄 Rerun Audit</button>
     </form>
     
-    <form action="{{ url_for('convert_audit_to_markdown', audit_id=audit.id) }}" method="POST" style="display:inline;">
+    <form action="{{ url_for('convert_audit_to_markdown', audit_id=audit.id) }}" method="POST">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <label for="audit-markdown-consent">
+        <input type="checkbox" id="audit-markdown-consent" name="consent_jina" value="yes" required />
+        I agree to send the full URL to the third-party Jina AI Reader (r.jina.ai), which fetches the page from its own network. This includes internal hostnames and any sensitive information in the URL, such as query parameters or credentials.
+      </label>
       <button type="submit" class="btn btn-secondary">📝 Convert to Markdown</button>
     </form>
   {% endif %}

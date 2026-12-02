@@ -270,8 +270,8 @@ class TestSecurityEvents:
             ("/audit/url", {"url": "https://example.com/private?token=secret"}),
             ("/audit/file", {"file": (BytesIO(b"private file contents"), "private.html")}),
             ("/audit/{id}/rerun", {}),
-            ("/convert/url", {"url": "https://example.com/private?token=secret"}),
-            ("/audit/{id}/convert-markdown", {}),
+            ("/convert/url", {"url": "https://example.com/private?token=secret", "consent_jina": "yes"}),
+            ("/audit/{id}/convert-markdown", {"consent_jina": "yes"}),
             ("/audit/{id}/delete", {}),
         ],
     )
@@ -331,7 +331,8 @@ class TestSecurityEvents:
     @patch("app.convert_to_markdown", return_value={"markdown": None, "error": "private error"})
     def test_conversion_error_is_recorded(self, mock_convert, client):
         response = client.post(
-            "/convert/url", data={"url": "https://example.com"}, follow_redirects=True
+            "/convert/url", data={"url": "https://example.com", "consent_jina": "yes"},
+            follow_redirects=True
         )
         assert b"Unable to convert this page to Markdown. Please try again." in response.data
         assert b"private error" not in response.data
@@ -345,7 +346,8 @@ class TestSecurityEvents:
         self, mock_get, client, sample_audit, caplog
     ):
         response = client.post(
-            f"/audit/{sample_audit}/convert-markdown", follow_redirects=True
+            f"/audit/{sample_audit}/convert-markdown", data={"consent_jina": "yes"},
+            follow_redirects=True
         )
         assert b"Unable to convert this page to Markdown. Please try again." in response.data
         assert b"private resolver detail" not in response.data
@@ -363,15 +365,88 @@ class TestSecurityEvents:
         assert events[-1]["status"] == 500
 
 
+class TestMarkdownConsent:
+    @pytest.mark.parametrize("audit_route", [False, True])
+    @patch("app.convert_to_markdown", return_value={"markdown": "ok", "error": None})
+    def test_conversion_requires_consent_and_csrf(
+        self, mock_convert, client, sample_audit, monkeypatch, audit_route
+    ):
+        monkeypatch.setitem(app.config, "WTF_CSRF_ENABLED", True)
+        path = f"/audit/{sample_audit}" if audit_route else "/"
+        action = f"/audit/{sample_audit}/convert-markdown" if audit_route else "/convert/url"
+        soup = BeautifulSoup(client.get(path).data, "html.parser")
+        form = soup.find("form", action=action)
+        token = form.find("input", attrs={"name": "csrf_token"})["value"]
+        data = {"url": "https://example.com", "consent_jina": "yes"}
+        assert client.post(action, data=data).status_code == 400
+        mock_convert.assert_not_called()
+        data["csrf_token"] = token
+        assert client.post(action, data=data).status_code == 200
+        mock_convert.assert_called_once()
+
+    @pytest.mark.parametrize("audit_route", [False, True])
+    def test_form_discloses_third_party_and_requires_consent(self, client, sample_audit, audit_route):
+        path = f"/audit/{sample_audit}" if audit_route else "/"
+        action = f"/audit/{sample_audit}/convert-markdown" if audit_route else "/convert/url"
+        soup = BeautifulSoup(client.get(path).data, "html.parser")
+        form = soup.find("form", action=action)
+        checkbox = form.find("input", attrs={"name": "consent_jina"})
+        assert checkbox["type"] == "checkbox"
+        assert checkbox["value"] == "yes"
+        assert checkbox.has_attr("required")
+        assert not checkbox.has_attr("checked")
+        label = form.find("label", attrs={"for": checkbox["id"]}).get_text(" ", strip=True)
+        assert "third-party Jina AI Reader (r.jina.ai)" in label
+        assert "full URL" in label
+        assert "internal hostnames" in label
+        assert "query parameters or credentials" in label
+        assert "own network" in label
+
+    @pytest.mark.parametrize("audit_route", [False, True])
+    @pytest.mark.parametrize("consent", [None, "", "no"])
+    @patch("app.convert_to_markdown")
+    def test_missing_or_invalid_consent_never_converts(
+        self, mock_convert, client, sample_audit, audit_route, consent
+    ):
+        with app.app_context():
+            db.session.get(Audit, sample_audit).target = "https://internal.example/private"
+            db.session.commit()
+        path = f"/audit/{sample_audit}/convert-markdown" if audit_route else "/convert/url"
+        data = {"url": "https://internal.example/private"}
+        if consent is not None:
+            data["consent_jina"] = consent
+        response = client.post(path, data=data, follow_redirects=True)
+        assert response.status_code == 200
+        assert b"Please agree to send the URL to Jina AI Reader" in response.data
+        mock_convert.assert_not_called()
+        with open(app.config["AUDIT_LOG_PATH"], encoding="utf-8") as log:
+            assert json.loads(log.readlines()[-1])["outcome"] == "rejected"
+
+    @pytest.mark.parametrize("audit_route", [False, True])
+    @patch("app.convert_to_markdown", return_value={"markdown": "ok", "error": None})
+    def test_consent_converts_full_internal_url(self, mock_convert, client, sample_audit, audit_route):
+        target = "https://internal.example/private?key=value"
+        with app.app_context():
+            db.session.get(Audit, sample_audit).target = target
+            db.session.commit()
+        path = f"/audit/{sample_audit}/convert-markdown" if audit_route else "/convert/url"
+        response = client.post(path, data={"url": target, "consent_jina": "yes"})
+        assert response.status_code == 200
+        if audit_route:
+            mock_convert.assert_called_once_with(target, audit_id=sample_audit)
+        else:
+            mock_convert.assert_called_once_with(target)
+
+
 class TestMarkdownViewer:
     @pytest.mark.parametrize("audit_route", [False, True])
     @patch("app.convert_to_markdown")
     def test_viewer_uses_local_marked(self, mock_convert, client, sample_audit, audit_route):
         mock_convert.return_value = {"markdown": "# Example", "error": None}
         if audit_route:
-            response = client.post(f"/audit/{sample_audit}/convert-markdown")
+            response = client.post(f"/audit/{sample_audit}/convert-markdown", data={"consent_jina": "yes"})
         else:
-            response = client.post("/convert/url", data={"url": "https://example.com"})
+            response = client.post("/convert/url", data={"url": "https://example.com", "consent_jina": "yes"})
 
         assert response.status_code == 200
         scripts = BeautifulSoup(response.data, "html.parser").find_all("script", src=True)
@@ -434,6 +509,10 @@ class TestMarkdownViewer:
                         input.name = 'url';
                         input.value = 'https://example.com';
                         form.appendChild(input);
+                        const consent = document.createElement('input');
+                        consent.name = 'consent_jina';
+                        consent.value = 'yes';
+                        form.appendChild(consent);
                         document.body.appendChild(form);
                         form.submit();
                     }""", path)
