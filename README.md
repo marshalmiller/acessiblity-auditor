@@ -27,6 +27,8 @@ The Markdown converter uses Jina AI Reader API to transform web pages into clean
 - Portable and editable
 - Compatible with documentation tools
 
+Conversion requires your consent to send the full URL to the third-party Jina AI Reader (r.jina.ai), which fetches the page from its own network. This includes internal hostnames and any sensitive information in the URL, such as query parameters or credentials. Do not consent if the URL should not be shared with Jina.
+
 The built-in cheat sheet provides quick reference for Markdown syntax and accessibility tips.
 
 ## Standards
@@ -40,10 +42,15 @@ This auditor uses:
 
 ## Deployment
 
-Set `SECRET_KEY` to a private, securely generated value before starting the
-application. For example, generate one with
-`python -c "import secrets; print(secrets.token_hex(32))"`. Use the same key
-across workers and restarts; replace any old example key when upgrading.
+Set `SECRET_KEY` to a private, securely generated value, and configure
+`AUDITOR_USERNAME` plus a unique `AUDITOR_PASSWORD` of at least 16 characters
+before starting the application. For example, generate values with
+`python -c "import secrets; print(secrets.token_hex(32))"` for the key and
+`python -c "import secrets; print(secrets.token_urlsafe(32))"` for the password.
+Use the same key and credentials across workers and restarts; replace any old
+example key when upgrading. Audit records are restricted to the configured
+operator. Docker Compose binds to localhost by default; use an authenticated
+HTTPS reverse proxy for remote access.
 
 ### Docker (Recommended)
 
@@ -77,6 +84,8 @@ See [DOCKER.md](DOCKER.md) for complete deployment instructions, including:
 3. Run the application:
    ```bash
    export SECRET_KEY="<generated-key>"
+   export AUDITOR_USERNAME="your-user"
+   export AUDITOR_PASSWORD="<generated-password>"
    python app.py
    ```
 

@@ -23,6 +23,8 @@ class TestContainer(unittest.TestCase):
                     "docker", "run", "-d", "--rm",
                     "--cap-drop=ALL", "--security-opt=no-new-privileges:true",
                     "-e", f"SECRET_KEY={secrets.token_hex(32)}",
+                    "-e", "AUDITOR_USERNAME=container-test",
+                    "-e", f"AUDITOR_PASSWORD={secrets.token_urlsafe(32)}",
                     "-v", f"{volume}:/tmp/accessibility_uploads",
                     IMAGE,
                 ],

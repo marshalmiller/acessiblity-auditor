@@ -26,7 +26,7 @@ REM Create .env file if it doesn't exist
 if not exist .env (
     echo Creating .env file...
     copy .env.example .env >nul
-    echo WARNING: Please edit .env and set a secure SECRET_KEY for production!
+    echo WARNING: Edit .env and set SECRET_KEY, AUDITOR_USERNAME, and a 16+ character AUDITOR_PASSWORD.
     echo.
 )
 
