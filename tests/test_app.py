@@ -4,16 +4,19 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from base64 import b64encode
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from unittest.mock import MagicMock, patch
 
+import aiohttp
 import pytest
-import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 from werkzeug.serving import make_server
@@ -48,6 +51,9 @@ def client(tmp_path, monkeypatch):
     app.config["TESTING"] = True
     app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///:memory:"
     app.config["WTF_CSRF_ENABLED"] = False
+    app.config["LIMIT_DIRECTORY"] = str(tmp_path)
+    app.config["RATE_LIMIT"] = 10
+    app.config["RATE_WINDOW"] = 60
     monkeypatch.setitem(app.config, "AUDIT_LOG_PATH", str(tmp_path / "security-events.jsonl"))
 
     with app.app_context():
@@ -341,7 +347,7 @@ class TestSecurityEvents:
         assert json.loads(lines[-1])["outcome"] == "error"
         assert "private error" not in "".join(lines)
 
-    @patch("app.requests.get", side_effect=requests.ConnectionError("private resolver detail"))
+    @patch("app._fetch_markdown", side_effect=aiohttp.ClientConnectionError("private resolver detail"))
     def test_conversion_exception_is_logged_with_audit_id_but_not_flashed(
         self, mock_get, client, sample_audit, caplog
     ):
@@ -363,6 +369,114 @@ class TestSecurityEvents:
         assert events[-1]["event"] == "action_result"
         assert events[-1]["outcome"] == "error"
         assert events[-1]["status"] == 500
+
+
+class TestRequestLimits:
+    @pytest.mark.parametrize("route", [
+        "/audit/url",
+        "/audit/file",
+        "/audit/1/rerun",
+        "/convert/url",
+        "/audit/1/convert-markdown",
+    ])
+    def test_expensive_routes_reject_when_another_process_is_busy(self, client, route):
+        path = os.path.join(app.config["LIMIT_DIRECTORY"], "work.sqlite3")
+        process = subprocess.Popen(
+            [sys.executable, "-u", "-c",
+             "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+             "c.execute('BEGIN EXCLUSIVE'); print('ready'); sys.stdin.read()",
+             path],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        try:
+            assert process.stdout.readline() == b"ready\n"
+            response = client.post(route)
+            assert response.status_code == 503
+            assert response.headers["Retry-After"] == "5"
+            assert client.get("/health").status_code == 200
+        finally:
+            process.stdin.close()
+            process.wait(timeout=5)
+            process.stdout.close()
+
+    def test_rate_limit_shared_across_routes_and_ips(self, client):
+        app.config["RATE_LIMIT"] = 2
+        for route in ("/audit/url", "/convert/url"):
+            assert client.post(route, environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code == 302
+        response = client.post("/audit/file", environ_base={"REMOTE_ADDR": "192.0.2.1"})
+        assert response.status_code == 429
+        assert int(response.headers["Retry-After"]) > 0
+        assert client.post("/audit/url", environ_base={"REMOTE_ADDR": "192.0.2.2"}).status_code == 302
+        assert client.get("/health", environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code == 200
+        with patch("app.time.time", return_value=time.time() + 61):
+            assert client.post("/audit/url", environ_base={"REMOTE_ADDR": "192.0.2.1"}).status_code == 302
+
+    @patch("app.check_url_accessibility", side_effect=RuntimeError("failed"))
+    def test_work_lock_released_after_failure(self, mock_check, client):
+        assert client.post("/audit/url", data={"url": "example.com"}).status_code == 302
+        with sqlite3.connect(os.path.join(app.config["LIMIT_DIRECTORY"], "work.sqlite3"), timeout=0) as conn:
+            conn.execute("BEGIN EXCLUSIVE")
+
+    @patch("app.check_url_accessibility", side_effect=ValueError("test"))
+    def test_forwarded_header_does_not_bypass_limit(self, mock_check, client):
+        app.config["RATE_LIMIT"] = 1
+        assert client.post("/audit/url", headers={"X-Forwarded-For": "192.0.2.1"}).status_code == 302
+        assert client.post("/audit/url", headers={"X-Forwarded-For": "192.0.2.2"}).status_code == 429
+
+
+class TestMarkdownFetch:
+    @pytest.fixture
+    def reader_server(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/error":
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                try:
+                    if self.path == "/slow":
+                        for _ in range(20):
+                            self.wfile.write(b"x")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    elif self.path == "/large":
+                        self.wfile.write(b"x" * (4 * 1024 * 1024 + 1))
+                    else:
+                        self.wfile.write(b"# Example")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        yield f"http://127.0.0.1:{server.server_port}"
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    @pytest.mark.parametrize("path, expected", [
+        ("/ok", "# Example"),
+        ("/error", "The page returned an error"),
+        ("/large", "response is too large"),
+        ("/slow", "Request timed out"),
+    ])
+    def test_fetch_responses_and_total_timeout(self, reader_server, path, expected):
+        from app import convert_to_markdown
+
+        original_get = aiohttp.ClientSession.get
+        original_timeout = aiohttp.ClientTimeout
+
+        def local_get(session, url, **kwargs):
+            return original_get(session, reader_server + path, **kwargs)
+
+        with patch("aiohttp.ClientSession.get", local_get), \
+             patch("aiohttp.ClientTimeout", side_effect=lambda **kwargs: original_timeout(total=0.2)):
+            result = convert_to_markdown("https://example.com")
+        assert expected in (result["markdown"] or result["error"])
 
 
 class TestMarkdownConsent:

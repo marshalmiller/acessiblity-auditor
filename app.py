@@ -4,16 +4,20 @@ Checks websites and documents for accessibility issues using axe-core (WCAG 2.2 
 PyMuPDF (for PDF documents), and python-docx (for Word documents).
 """
 
+import asyncio
 import json
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
+import time
 import uuid
 from datetime import datetime, timezone
+from functools import wraps
 
+import aiohttp
 import fitz  # PyMuPDF
-import requests
 from bs4 import BeautifulSoup
 from docx import Document as DocxDocument
 from flask import (
@@ -57,6 +61,11 @@ app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 app.config["UPLOAD_FOLDER"] = os.path.join(tempfile.gettempdir(), "accessibility_uploads")
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024  # 16 MB max upload
+app.config["LIMIT_DIRECTORY"] = os.environ.get(
+    "LIMIT_DIRECTORY", os.path.join(tempfile.gettempdir(), "accessibility_limits")
+)
+app.config["RATE_LIMIT"] = 10
+app.config["RATE_WINDOW"] = 60
 app.config["AUDIT_LOG_PATH"] = os.environ.get(
     "AUDIT_LOG_PATH", os.path.join(app.instance_path, "security-events.jsonl")
 )
@@ -171,6 +180,54 @@ def _log_security_response(response):
 
 # Path to the bundled axe-core script served locally
 AXE_CORE_PATH = os.path.join(os.path.dirname(__file__), "static", "js", "axe.min.js")
+
+
+def _rate_limit(client_ip):
+    """Atomically count requests across workers on this host."""
+    now = time.time()
+    window = app.config["RATE_WINDOW"]
+    path = os.path.join(app.config["LIMIT_DIRECTORY"], "rate.sqlite3")
+    with sqlite3.connect(path, timeout=0.1) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS clients (ip TEXT PRIMARY KEY, started REAL, count INTEGER)")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM clients WHERE started <= ?", (now - window,))
+        row = conn.execute("SELECT started, count FROM clients WHERE ip = ?", (client_ip,)).fetchone()
+        if row and row[1] >= app.config["RATE_LIMIT"]:
+            return max(1, int(row[0] + window - now) + 1)
+        if not row:
+            if conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0] >= 10000:
+                return window
+            conn.execute("INSERT INTO clients VALUES (?, ?, 1)", (client_ip, now))
+        else:
+            conn.execute("UPDATE clients SET count = count + 1 WHERE ip = ?", (client_ip,))
+    return None
+
+
+def limited_work(view):
+    """Reject excess work without waiting for another audit to finish."""
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        try:
+            os.makedirs(app.config["LIMIT_DIRECTORY"], mode=0o700, exist_ok=True)
+            retry = _rate_limit(request.remote_addr or "unknown")
+            if retry:
+                return "Too many requests. Please try again later.", 429, {"Retry-After": str(retry)}
+            conn = sqlite3.connect(
+                os.path.join(app.config["LIMIT_DIRECTORY"], "work.sqlite3"), timeout=0
+            )
+            try:
+                conn.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError:
+                conn.close()
+                return "An audit or conversion is already running. Please try again later.", 503, {"Retry-After": "5"}
+        except (OSError, sqlite3.Error):
+            app.logger.exception("Unable to enforce request limits")
+            return "Service temporarily unavailable.", 503, {"Retry-After": "5"}
+        try:
+            return view(*args, **kwargs)
+        finally:
+            conn.close()
+    return wrapped
 
 
 # ---------------------------------------------------------------------------
@@ -870,52 +927,68 @@ def _save_audit(target: str, audit_type: str, results: dict | None, error: str |
     return audit
 
 
+class MarkdownResponseTooLarge(ValueError):
+    pass
+
+
+async def _fetch_markdown(url: str) -> str:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "text/plain, */*",
+    }
+    timeout = aiohttp.ClientTimeout(total=15)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(f"https://r.jina.ai/{url}", headers=headers) as response:
+            response.raise_for_status()
+            content = bytearray()
+            async for chunk in response.content.iter_chunked(65536):
+                content.extend(chunk)
+                if len(content) > 4 * 1024 * 1024:
+                    raise MarkdownResponseTooLarge("Jina AI Reader response is too large.")
+            return content.decode(response.charset or "utf-8", errors="replace")
+
+
 def convert_to_markdown(url: str, audit_id: int | None = None) -> dict:
     """Convert a URL to markdown using Jina AI Reader API.
     
     Returns a dict with 'markdown' content and 'error' if any.
     """
     try:
-        # Jina AI Reader API endpoint
-        jina_url = f"https://r.jina.ai/{url}"
-        
-        # Add headers as recommended by Jina
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'Accept': 'text/plain, */*'
-        }
-        
-        response = requests.get(jina_url, headers=headers, timeout=60)
-        response.raise_for_status()
-        
+        markdown = asyncio.run(_fetch_markdown(url))
         # Check if we got content
-        if not response.text or len(response.text.strip()) == 0:
+        if not markdown or len(markdown.strip()) == 0:
             return {
                 "markdown": None,
                 "error": "Jina AI Reader returned empty content. The URL may be inaccessible or blocked."
             }
         
         return {
-            "markdown": response.text,
+            "markdown": markdown,
             "error": None
         }
-    except requests.Timeout as exc:
+    except asyncio.TimeoutError as exc:
         _log_exception_details("Markdown conversion timed out", exc, audit_id)
         return {
             "markdown": None,
             "error": "Request timed out. The page may be too large or slow to respond."
         }
-    except requests.HTTPError as exc:
+    except aiohttp.ClientResponseError as exc:
         _log_exception_details("Markdown conversion returned an HTTP error", exc, audit_id)
         return {
             "markdown": None,
             "error": "The page returned an error and could not be converted."
         }
-    except requests.RequestException as exc:
+    except aiohttp.ClientError as exc:
         _log_exception_details("Markdown conversion request failed", exc, audit_id)
         return {
             "markdown": None,
             "error": "Unable to retrieve the page for conversion."
+        }
+    except MarkdownResponseTooLarge as exc:
+        _log_exception_details("Markdown conversion response too large", exc, audit_id)
+        return {
+            "markdown": None,
+            "error": "Jina AI Reader response is too large."
         }
     except Exception as exc:
         _log_exception_details("Markdown conversion failed", exc, audit_id)
@@ -954,6 +1027,7 @@ def _owned_audit_or_404(audit_id: int) -> Audit:
 
 
 @app.route("/audit/url", methods=["POST"])
+@limited_work
 def audit_url():
     url = request.form.get("url", "").strip()
     if not url:
@@ -978,6 +1052,7 @@ def audit_url():
 
 
 @app.route("/audit/file", methods=["POST"])
+@limited_work
 def audit_file():
     if "file" not in request.files:
         g.security_outcome = "rejected"
@@ -1041,6 +1116,7 @@ def audit_detail(audit_id: int):
 
 
 @app.route("/audit/<int:audit_id>/rerun", methods=["POST"])
+@limited_work
 def rerun_audit(audit_id: int):
     """Rerun an audit with the same target and type, linking to the original."""
     original_audit = _owned_audit_or_404(audit_id)
@@ -1104,6 +1180,7 @@ def rerun_audit(audit_id: int):
 
 
 @app.route("/convert/url", methods=["POST"])
+@limited_work
 def convert_url_to_markdown():
     """Convert a URL to markdown using Jina AI Reader."""
     url = request.form.get("url", "").strip()
@@ -1130,6 +1207,7 @@ def convert_url_to_markdown():
 
 
 @app.route("/audit/<int:audit_id>/convert-markdown", methods=["POST"])
+@limited_work
 def convert_audit_to_markdown(audit_id: int):
     """Convert an audited URL to markdown."""
     audit = _owned_audit_or_404(audit_id)
