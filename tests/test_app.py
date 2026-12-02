@@ -30,6 +30,9 @@ os.environ.setdefault("AUDITOR_PASSWORD", secrets.token_urlsafe(32))
 
 from app import (
     Audit,
+    DOCUMENT_PARSER_MEMORY_LIMIT,
+    _run_document_parser,
+    _set_document_parser_resource_limits,
     _compute_score,
     _normalise_url,
     allowed_file,
@@ -38,6 +41,7 @@ from app import (
     check_url_accessibility,
     db,
 )
+import app as app_module
 
 
 # ---------------------------------------------------------------------------
@@ -846,7 +850,7 @@ class TestAuditFileRoute:
             assert audit is not None
             assert audit.audit_type == "html"
 
-    @patch("app.check_pdf_accessibility")
+    @patch("app._run_document_parser")
     def test_pdf_file_creates_audit(self, mock_check, client):
         mock_check.return_value = {
             "violations": [
@@ -891,11 +895,12 @@ class TestAuditFileRoute:
         assert f"audit_id={audit_id}" in caplog.text
         assert "private parser detail" in caplog.text
 
-    @patch("app.check_pdf_accessibility")
+    @patch("app._run_document_parser")
     def test_same_filename_uploads_use_distinct_temporary_files(self, mock_check, client):
         uploaded_files = []
 
-        def capture_upload(path):
+        def capture_upload(parser_name, path):
+            assert parser_name == "pdf"
             with open(path, "rb") as uploaded_file:
                 uploaded_files.append((path, uploaded_file.read()))
             return {"violations": [], "passes": [], "incomplete": [], "inapplicable": []}
@@ -1069,3 +1074,45 @@ class TestPDFAccessibilityLogic:
 
         violation_ids = [v["id"] for v in results["violations"]]
         assert "pdf-title" in violation_ids
+
+
+class TestDocumentParserLimits:
+    def test_parser_resource_limits_are_applied(self, monkeypatch):
+        resource_calls = []
+        monkeypatch.setattr(
+            app_module.resource,
+            "setrlimit",
+            lambda limit, values: resource_calls.append((limit, values)),
+        )
+
+        _set_document_parser_resource_limits()
+
+        limits = dict(resource_calls)
+        assert limits[app_module.resource.RLIMIT_AS][1] == (
+            limits[app_module.resource.RLIMIT_AS][0]
+        )
+        assert limits[app_module.resource.RLIMIT_AS][0] > DOCUMENT_PARSER_MEMORY_LIMIT
+        assert limits[app_module.resource.RLIMIT_CPU][0] <= 30
+
+    def test_pdf_and_docx_parse_in_resource_limited_processes(self, tmp_path):
+        pdf_path = tmp_path / "small.pdf"
+        pdf = app_module.fitz.open()
+        pdf.new_page().insert_text((72, 72), "Accessible document")
+        pdf.save(pdf_path)
+        pdf.close()
+
+        from docx import Document as DocxDocument
+
+        docx_path = tmp_path / "small.docx"
+        docx = DocxDocument()
+        docx.add_paragraph("Accessible document")
+        docx.save(docx_path)
+
+        assert "violations" in _run_document_parser("pdf", str(pdf_path))
+        assert "violations" in _run_document_parser("docx", str(docx_path))
+
+    def test_parser_timeout_is_reported_as_a_controlled_error(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(app_module, "DOCUMENT_PARSER_TIMEOUT", 0)
+
+        with pytest.raises(RuntimeError, match="resource limits"):
+            _run_document_parser("pdf", str(tmp_path / "unused.pdf"))
