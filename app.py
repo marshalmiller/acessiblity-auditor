@@ -6,6 +6,7 @@ PyMuPDF (for PDF documents), and python-docx (for Word documents).
 
 import asyncio
 import json
+import multiprocessing
 import os
 import re
 import secrets
@@ -15,6 +16,11 @@ import time
 import uuid
 from datetime import datetime, timezone
 from functools import wraps
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 import aiohttp
 import fitz  # PyMuPDF
@@ -856,6 +862,90 @@ def _compute_score(violations: list, passes: list, incomplete: list) -> float:
     return round(raw * 100, 1)
 
 
+DOCUMENT_PARSER_MEMORY_LIMIT = 512 * 1024 * 1024
+DOCUMENT_PARSER_CPU_LIMIT = 30
+DOCUMENT_PARSER_TIMEOUT = 45
+DOCUMENT_PARSER_RESULT_LIMIT = 16 * 1024 * 1024
+
+
+def _set_document_parser_resource_limits():
+    if resource is None:
+        raise RuntimeError("Document parsing resource limits are unavailable")
+
+    with open("/proc/self/statm", encoding="ascii") as statm:
+        virtual_pages = int(statm.read().split()[0])
+    current_virtual_size = virtual_pages * os.sysconf("SC_PAGE_SIZE")
+    address_space_limit = current_virtual_size + DOCUMENT_PARSER_MEMORY_LIMIT
+    _, address_space_hard_limit = resource.getrlimit(resource.RLIMIT_AS)
+    if address_space_hard_limit != resource.RLIM_INFINITY:
+        address_space_limit = min(address_space_limit, address_space_hard_limit)
+    if address_space_limit <= current_virtual_size:
+        raise RuntimeError("Document parser has insufficient address space")
+
+    resource.setrlimit(
+        resource.RLIMIT_AS, (address_space_limit, address_space_limit)
+    )
+    _, cpu_hard_limit = resource.getrlimit(resource.RLIMIT_CPU)
+    if cpu_hard_limit == resource.RLIM_INFINITY:
+        cpu_hard_limit = DOCUMENT_PARSER_CPU_LIMIT + 1
+    cpu_limit = min(DOCUMENT_PARSER_CPU_LIMIT, cpu_hard_limit)
+    cpu_hard_limit = min(DOCUMENT_PARSER_CPU_LIMIT + 1, cpu_hard_limit)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_hard_limit))
+
+
+def _document_parser_worker(connection, parser_name: str, document_path: str):
+    try:
+        _set_document_parser_resource_limits()
+        parser = {
+            "pdf": check_pdf_accessibility,
+            "docx": check_docx_accessibility,
+        }[parser_name]
+        result = json.dumps(parser(document_path), separators=(",", ":"))
+        if len(result.encode("utf-8")) > DOCUMENT_PARSER_RESULT_LIMIT:
+            raise RuntimeError("Document parser result exceeds its size limit")
+        connection.send((True, result))
+    except Exception:
+        connection.send((False, None))
+    finally:
+        connection.close()
+
+
+def _run_document_parser(parser_name: str, document_path: str) -> dict:
+    """Run document parsing outside the web worker with bounded resources."""
+    context = multiprocessing.get_context("spawn")
+    parent_connection, child_connection = context.Pipe(duplex=False)
+    process = context.Process(
+        target=_document_parser_worker,
+        args=(child_connection, parser_name, document_path),
+    )
+    started = False
+    try:
+        process.start()
+        started = True
+        child_connection.close()
+        if not parent_connection.poll(DOCUMENT_PARSER_TIMEOUT):
+            process.terminate()
+            process.join()
+            raise RuntimeError("Document parsing exceeded its resource limits")
+        try:
+            succeeded, result = parent_connection.recv()
+        except EOFError as exc:
+            raise RuntimeError("Document parsing exceeded its resource limits") from exc
+        process.join(timeout=1)
+        if process.is_alive():
+            process.terminate()
+            process.join()
+        if not succeeded:
+            raise RuntimeError("Document parsing exceeded its resource limits")
+        return json.loads(result)
+    finally:
+        parent_connection.close()
+        child_connection.close()
+        if started and process.is_alive():
+            process.terminate()
+            process.join()
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -1084,9 +1174,9 @@ def audit_file():
     try:
         uploaded_file.save(tmp_path)
         if ext == "pdf":
-            results = check_pdf_accessibility(tmp_path)
+            results = _run_document_parser("pdf", tmp_path)
         elif ext == "docx":
-            results = check_docx_accessibility(tmp_path)
+            results = _run_document_parser("docx", tmp_path)
         else:  # html / htm
             with open(tmp_path, encoding="utf-8", errors="replace") as fh:
                 html_content = fh.read()
