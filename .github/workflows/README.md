@@ -74,6 +74,7 @@ The workflow requires these permissions (automatically granted):
 - `contents: read` - Read repository code
 - `packages: write` - Push images to GitHub Container Registry
 - `id-token: write` - Generate attestations
+- `attestations: write` - Store build provenance attestations
 
 ### Caching
 
