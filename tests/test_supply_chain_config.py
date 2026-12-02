@@ -26,4 +26,15 @@ def test_workflow_actions_use_commit_shas_and_attestation_has_build_id():
     actions = re.findall(r"uses:\s+\S+@([0-9a-f]{40})(?:\s+#.*)?$", workflow, re.MULTILINE)
 
     assert len(actions) == 6
-    assert "id: build" in workflow
+
+    build = re.search(r"^      - name: Build and push Docker image\n(.*?)(?=^      - name:|\Z)", workflow, re.MULTILINE | re.DOTALL)
+    attestation = re.search(r"^      - name: Generate artifact attestation\n(.*?)(?=^      - name:|\Z)", workflow, re.MULTILINE | re.DOTALL)
+    assert build and attestation
+    assert re.search(r"^        id: build$", build[1], re.MULTILINE)
+    assert re.search(r"^        uses: docker/build-push-action@", build[1], re.MULTILINE)
+    assert "push: ${{ github.event_name != 'pull_request' }}" in build[1]
+    assert re.search(r"^        uses: actions/attest-build-provenance@", attestation[1], re.MULTILINE)
+    assert "if: github.event_name != 'pull_request'" in attestation[1]
+    assert "subject-digest: ${{ steps.build.outputs.digest }}" in attestation[1]
+    assert "push-to-registry: true" in attestation[1]
+    assert re.search(r"^      attestations: write$", workflow, re.MULTILINE)
