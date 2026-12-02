@@ -32,6 +32,7 @@ from app import (
     Audit,
     _compute_score,
     _normalise_url,
+    _validate_public_http_url,
     allowed_file,
     app,
     check_html_accessibility,
@@ -185,6 +186,40 @@ class TestHelpers:
     def test_normalise_url_strips_whitespace(self):
         assert _normalise_url("  example.com  ") == "https://example.com"
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://127.0.0.1",
+            "http://8.8.8.8",
+            "http://10.0.0.1",
+            "http://169.254.169.254",
+            "http://[::1]",
+            "http://[fe80::1]",
+            "file:///etc/passwd",
+            "ftp://example.com",
+        ],
+    )
+    def test_validate_public_http_url_rejects_unsafe_urls(self, url):
+        with pytest.raises(ValueError):
+            _validate_public_http_url(url)
+
+    @patch("app.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 443))])
+    def test_validate_public_http_url_accepts_public_hosts(self, _mock_getaddrinfo):
+        _validate_public_http_url("https://example.com")
+
+    @patch(
+        "app.socket.getaddrinfo",
+        return_value=[
+            (2, 1, 6, "", ("8.8.8.8", 443)),
+            (2, 1, 6, "", ("10.0.0.1", 443)),
+        ],
+    )
+    def test_validate_public_http_url_rejects_mixed_public_and_private_dns(
+        self, _mock_getaddrinfo
+    ):
+        with pytest.raises(ValueError):
+            _validate_public_http_url("https://mixed.example")
+
     def test_allowed_file_pdf(self):
         assert allowed_file("report.pdf") is True
 
@@ -245,6 +280,53 @@ class TestBrowserSandbox:
         mock_playwright.return_value.__enter__.return_value.chromium.launch.assert_called_once_with(
             headless=True, chromium_sandbox=True
         )
+
+    @patch("app._load_axe_script", return_value="axe")
+    @patch("app.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 443))])
+    @patch("app.sync_playwright")
+    def test_url_audit_guards_http_and_websocket_requests(
+        self, mock_playwright, _mock_getaddrinfo, _mock_axe
+    ):
+        browser = mock_playwright.return_value.__enter__.return_value.chromium.launch.return_value
+        page = browser.new_context.return_value.new_page.return_value
+        page.evaluate.side_effect = [
+            None,
+            {"violations": [], "passes": [], "incomplete": [], "inapplicable": []},
+        ]
+
+        check_url_accessibility("https://example.com")
+
+        context = browser.new_context.return_value
+        _, request_handler = context.route.call_args.args
+        blocked_request = MagicMock()
+        blocked_request.request.url = "http://127.0.0.1/"
+        request_handler(blocked_request)
+        blocked_request.abort.assert_called_once()
+
+        allowed_request = MagicMock()
+        allowed_request.request.url = "https://example.com/resource"
+        request_handler(allowed_request)
+        allowed_request.continue_.assert_called_once()
+
+        _, websocket_handler = context.route_web_socket.call_args.args
+        blocked_websocket = MagicMock()
+        blocked_websocket.url = "ws://[::1]/"
+        websocket_handler(blocked_websocket)
+        blocked_websocket.close.assert_called_once()
+
+        allowed_websocket = MagicMock()
+        allowed_websocket.url = "wss://example.com/socket"
+        websocket_handler(allowed_websocket)
+        allowed_websocket.connect_to_server.assert_called_once()
+
+    @patch("app.sync_playwright")
+    def test_url_audit_rejects_private_initial_destination_before_launch(
+        self, mock_playwright
+    ):
+        with pytest.raises(ValueError):
+            check_url_accessibility("http://127.0.0.1")
+
+        mock_playwright.assert_not_called()
 
     @patch("app._load_axe_script", return_value="axe")
     @patch("app.sync_playwright")
@@ -763,6 +845,21 @@ class TestAuditUrlRoute:
         follow = client.post("/audit/url", data={"url": ""}, follow_redirects=True)
         assert b"Please enter a URL" in follow.data
 
+    @patch("app.sync_playwright")
+    def test_private_url_is_rejected_before_browser_launch(self, mock_playwright, client):
+        response = client.post(
+            "/audit/url",
+            data={"url": "http://127.0.0.1"},
+            follow_redirects=True,
+        )
+
+        assert response.status_code == 200
+        mock_playwright.assert_not_called()
+        with app.app_context():
+            audit = Audit.query.first()
+            assert audit.target == "http://127.0.0.1"
+            assert audit.status == "error"
+
     @patch("app.check_url_accessibility")
     def test_valid_url_creates_audit(self, mock_check, client):
         mock_check.return_value = {
@@ -952,6 +1049,25 @@ class TestAuditDetailRoute:
 
 
 class TestRerunAuditRoute:
+    @patch("app.sync_playwright")
+    def test_rerun_rejects_private_stored_target_before_browser_launch(
+        self, mock_playwright, client, sample_audit
+    ):
+        with app.app_context():
+            audit = db.session.get(Audit, sample_audit)
+            audit.target = "http://127.0.0.1"
+            db.session.commit()
+
+        response = client.post(
+            f"/audit/{sample_audit}/rerun", follow_redirects=True
+        )
+
+        assert response.status_code == 200
+        mock_playwright.assert_not_called()
+        with app.app_context():
+            rerun = Audit.query.filter_by(parent_audit_id=sample_audit).first()
+            assert rerun.status == "error"
+
     @patch("app.check_url_accessibility", side_effect=RuntimeError("private resolver detail"))
     def test_rerun_failure_creates_redacted_error_audit(
         self, mock_check, client, sample_audit, caplog
