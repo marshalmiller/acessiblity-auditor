@@ -5,17 +5,20 @@ PyMuPDF (for PDF documents), and python-docx (for Word documents).
 """
 
 import asyncio
+import ipaddress
 import json
 import multiprocessing
 import os
 import re
 import secrets
 import sqlite3
+import socket
 import tempfile
 import time
 import uuid
 from datetime import datetime, timezone
 from functools import wraps
+from urllib.parse import urlsplit, urlunsplit
 
 try:
     import resource
@@ -38,6 +41,7 @@ from flask import (
     url_for,
 )
 from flask_sqlalchemy import SQLAlchemy
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 from sqlalchemy import inspect, text
@@ -306,12 +310,49 @@ def _load_axe_script() -> str:
         return fh.read()
 
 
+def _validate_public_http_url(url: str) -> None:
+    """Reject URLs that do not resolve exclusively to globally routable addresses."""
+    try:
+        parsed = urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid URL") from exc
+
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError("Only public HTTP(S) URLs are allowed")
+
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("IP-literal hosts are not allowed")
+
+    try:
+        addresses = {
+            ipaddress.ip_address(record[4][0])
+            for record in socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        }
+    except (OSError, ValueError) as exc:
+        raise ValueError("The URL host could not be resolved") from exc
+
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError("Only public HTTP(S) URLs are allowed")
+
+
 def check_url_accessibility(url: str) -> dict:
     """Run axe-core accessibility checks against a live URL using Playwright.
 
     Returns a dict with keys: violations, passes, incomplete, inapplicable.
     Raises RuntimeError on failure.
     """
+    _validate_public_http_url(url)
     axe_script = _load_axe_script()
 
     with sync_playwright() as p:
@@ -321,8 +362,43 @@ def check_url_accessibility(url: str) -> dict:
                 user_agent=(
                     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                )
+                ),
+                service_workers="block",
             )
+            context.route(
+                "**/*",
+                lambda route: (
+                    route.continue_()
+                    if _is_public_http_request(route.request.url)
+                    else route.abort()
+                ),
+            )
+
+            def guard_websocket(web_socket_route):
+                websocket_url = urlsplit(web_socket_route.url)
+                http_scheme = {"ws": "http", "wss": "https"}.get(
+                    websocket_url.scheme.lower()
+                )
+                if not http_scheme:
+                    web_socket_route.close()
+                    return
+                http_url = urlunsplit(
+                    (
+                        http_scheme,
+                        websocket_url.netloc,
+                        websocket_url.path,
+                        websocket_url.query,
+                        websocket_url.fragment,
+                    )
+                )
+                try:
+                    _validate_public_http_url(http_url)
+                except ValueError:
+                    web_socket_route.close()
+                else:
+                    web_socket_route.connect_to_server()
+
+            context.route_web_socket("**/*", guard_websocket)
             page = context.new_page()
             page.set_default_timeout(30_000)
             page.goto(url, wait_until="domcontentloaded")
@@ -344,8 +420,18 @@ def check_url_accessibility(url: str) -> dict:
             return results
         except PlaywrightTimeoutError as exc:
             raise RuntimeError(f"Page timed out: {exc}") from exc
+        except PlaywrightError as exc:
+            raise RuntimeError("The browser could not complete the audit") from exc
         finally:
             browser.close()
+
+
+def _is_public_http_request(url: str) -> bool:
+    try:
+        _validate_public_http_url(url)
+    except ValueError:
+        return False
+    return True
 
 
 def check_html_accessibility(html_content: str, filename: str) -> dict:
